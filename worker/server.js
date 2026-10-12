@@ -14,7 +14,7 @@ export function schoolHost(value) {
   return url.origin;
 }
 export class SchoolClient {
-  constructor(host=DEFAULT_HOST,cookies={}) {this.host=schoolHost(host);this.cookies={...cookies};}
+  constructor(host=DEFAULT_HOST,cookies={},transport={}) {this.host=schoolHost(host);this.cookies={...cookies};this.transport=transport;}
   async request(path,params,method='POST',redirects=0) {
     const url=new URL(path,this.host);
     if(url.origin!==this.host)throw new AppError('СУШ вернул другой адрес.');
@@ -22,7 +22,16 @@ export class SchoolClient {
     const init={method,headers,redirect:'manual',signal:AbortSignal.timeout(18000)};
     if(method==='POST'){headers['Content-Type']='application/x-www-form-urlencoded';init.body=new URLSearchParams(params||{})}
     else for(const [k,v]of Object.entries(params||{}))url.searchParams.set(k,v);
-    const response=await fetch(url,init);
+    let response;
+    if(this.transport.SUSH_RELAY_URL&&this.transport.SUSH_RELAY_TOKEN){
+      const relay=new URL(this.transport.SUSH_RELAY_URL);
+      if(relay.protocol!=='https:')throw new AppError('Некорректно настроен сервер подключения.',503,'CONFIG');
+      const result=await fetch(relay,{method:'POST',headers:{'Authorization':'Bearer '+this.transport.SUSH_RELAY_TOKEN,'Content-Type':'application/json'},body:JSON.stringify({url:url.href,method,headers,body:init.body?.toString()}),signal:AbortSignal.timeout(25000)});
+      if(!result.ok)throw new AppError('Сервер подключения к СУШ недоступен. Попробуйте позже.',503,'RELAY');
+      const data=await result.json(),remoteHeaders=new Headers(data.headers);
+      for(const c of data.cookies||[])remoteHeaders.append('set-cookie',c);
+      response=new Response(data.body,{status:data.status,headers:remoteHeaders});
+    }else response=await fetch(url,init);
     const cookies=response.headers.getSetCookie?.()||(response.headers.get('set-cookie')||'').split(/,(?=\s*[^;,\s]+=)/);
     for(const item of cookies){const pair=item.split(';')[0].trim(),i=pair.indexOf('=');if(i>0)this.cookies[pair.slice(0,i)]=pair.slice(i+1)}
     if([301,302,303,307,308].includes(response.status)){
@@ -96,7 +105,7 @@ export async function loadDashboard(client,selection={}){
     subject.calculatorSupported=groups.length>0&&groups.every(g=>g.formula===0)&&(local===null||subject.score===null||Math.abs(local-subject.score)<=0.06);
     return subject;
   });
-  return{...base,student:name(student.Name),klass:name(klass.Name),school:name(klass.OrganizationName),subjects};
+  return{...base,student:name(student.Name),klass:name(klass.Name),school:name(klass.OrganizationName),city:schoolIdentity(name(klass.OrganizationName),client.host).city,subjects};
 }
 function b64(bytes){let s='';for(const b of bytes)s+=String.fromCharCode(b);return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
 function from64(s){return Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0))}
@@ -105,18 +114,20 @@ export async function seal(session,secret){const iv=crypto.getRandomValues(new U
 export async function unseal(value,secret){try{const [iv,data]=value.split('.'),bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:from64(iv),additionalData:encoder.encode('enis-session-v1')},await key(secret),from64(data)),session=JSON.parse(decoder.decode(bytes));if(session.expires<Date.now())return null;schoolHost(session.host);return session}catch{return null}}
 function cookie(value,request,maxAge=HOURS){return'enis_session='+value+'; Path=/; HttpOnly; SameSite=Strict; Max-Age='+maxAge+(new URL(request.url).protocol==='https:'?'; Secure':'')}
 function pendingCookie(value,request,maxAge=900){return cookie(value,request,maxAge).replace('enis_session=','enis_login=')}
-function schoolIdentity(title,host){const city=title.match(/(?:НИШ|НЗМ)\s+(?:г\.\s*)?([^()]+)/)?.[1]?.trim()||'';return{host,name:clean(title.replace(/^Система управления школой\s*\(|\)$/g,'')),city}}
-export async function startLogin(host){
-  const client=new SchoolClient(host),html=await(await client.request('/root',undefined,'GET')).text();
+export function schoolIdentity(title,host){const cities=['Астана','Алматы','Шымкент','Караганда','Кызылорда','Кокшетау','Атырау','Уральск','Тараз','Семей','Павлодар','Актобе','Актау','Костанай','Петропавловск','Талдыкорган','Усть-Каменогорск','Туркестан'];const city=cities.find(c=>title.toLocaleLowerCase().includes(c.toLocaleLowerCase()))||'';return{host,name:clean(title.replace(/^Система управления школой\s*\(|\)$/g,'')),city}}
+export async function startLogin(host,transport={}){
+  const client=new SchoolClient(host,{},transport),html=await(await client.request('/root',undefined,'GET')).text();
   const full=/"FullName":"([^"]+)"/.exec(html)?.[1]||/\<title\>([^<]+)\<\/title\>/i.exec(html)?.[1]||'НИШ';
   let challenge=null;
   if(/var IpFromKazakhstan\s*=\s*'False'/i.test(html)){
-    const c=await client.json('/root/Account/RefreshRestoreCaptcha');
+    const result=await(await client.request('/root/Account/RefreshRestoreCaptcha',undefined,'GET')).json();
+    const c=result.data;
     if(c?.captchaData)challenge={type:Number(c.captchaType),data:c.captchaData};
   }
   return{client,school:schoolIdentity(full,client.host),challenge};
 }
-const security={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"};
+export const CONTENT_SECURITY_POLICY="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://www.google.com/recaptcha/; frame-src https://www.google.com/recaptcha/ https://recaptcha.google.com/recaptcha/; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const security={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':CONTENT_SECURITY_POLICY};
 const response=(data,status=200,extra={})=>new Response(JSON.stringify(data),{status,headers:{...security,'Content-Type':'application/json; charset=utf-8',...extra}});
 const attempts=new Map();
 export async function handle(request,env,page){
@@ -127,13 +138,13 @@ export async function handle(request,env,page){
   try{
     if(request.method!=='POST')return response({message:'Метод не поддерживается.'},405);
     if(request.headers.get('origin')!==url.origin||!request.headers.get('content-type')?.startsWith('application/json'))return response({message:'Запрос отклонён.'},403);
-    const text=await request.text();if(text.length>4096)return response({message:'Слишком большой запрос.'},413);
+    const text=await request.text();if(text.length>8192)return response({message:'Слишком большой запрос.'},413);
     let input;try{input=JSON.parse(text)}catch{return response({message:'Некорректный запрос.'},400)}
     if(!input||Array.isArray(input)||typeof input!=='object')return response({message:'Некорректный запрос.'},400);
     if(url.pathname==='/api/logout')return response({ok:true},200,{'Set-Cookie':cookie('',request,0)});
     if(url.pathname==='/api/login/start'){
       await key(env.SESSION_SECRET);
-      const info=await startLogin(input.school);
+      const info=await startLogin(input.school,env);
       const token=await seal({host:info.client.host,cookies:info.client.cookies,expires:Date.now()+900000},env.SESSION_SECRET);
       return response({school:info.school,challenge:info.challenge},200,{'Set-Cookie':pendingCookie(token,request)});
     }
@@ -147,7 +158,7 @@ export async function handle(request,env,page){
       if(!/^\d{12}$/.test(input.iin||'')||typeof input.password!=='string'||!input.password||input.password.length>256)throw new AppError('Введите ИИН из 12 цифр и пароль.',400,'VALIDATION');
       const pending=/(?:^|;\s*)enis_login=([^;]+)/.exec(request.headers.get('cookie')||'')?.[1];
       const state=pending?await unseal(pending,env.SESSION_SECRET):null;
-      const client=new SchoolClient(input.school,state?.host===schoolHost(input.school)?state.cookies:{});
+      const client=new SchoolClient(input.school,state?.host===schoolHost(input.school)?state.cookies:{},env);
       if(!state||state.host!==client.host)await(await client.request('/root',undefined,'GET')).text();
       const parameters={login:input.iin,password:input.password};
       for(const field of ['captchaInput','twoFactorAuthCode','application2FACode'])if(typeof input[field]==='string'&&input[field].length<=4096)parameters[field]=input[field];
@@ -171,7 +182,7 @@ export async function handle(request,env,page){
     if(!session)throw new AppError('Войдите в дневник.',401,'SESSION');
     if(url.pathname==='/api/dashboard'){
       if((input.year&&typeof input.year!=='string')||(input.period&&typeof input.period!=='string'))throw new AppError('Некорректный период.',400);
-      const client=new SchoolClient(session.host,session.cookies),dashboard=await loadDashboard(client,{year:input.year,period:input.period}),token=await seal({...session,cookies:client.cookies},env.SESSION_SECRET);
+      const client=new SchoolClient(session.host,session.cookies,env),dashboard=await loadDashboard(client,{year:input.year,period:input.period}),token=await seal({...session,cookies:client.cookies},env.SESSION_SECRET);
       return response(dashboard,200,{'Set-Cookie':cookie(token,request,Math.max(0,Math.floor((session.expires-Date.now())/1000)))});
     }
     return response({message:'Не найдено.'},404);

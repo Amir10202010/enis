@@ -10,7 +10,7 @@ export default async function handler(req,res){
   }
   const url=new URL(req.url,proto+'://'+host),route=url.searchParams.get('route');
   if(route){url.pathname='/api/'+route;url.searchParams.delete('route')}
-  const response=await worker.fetch(new Request(url,{method:req.method,headers,body}),{SESSION_SECRET:process.env.SESSION_SECRET});
+  const response=await worker.fetch(new Request(url,{method:req.method,headers,body}),{SESSION_SECRET:process.env.SESSION_SECRET,SUSH_RELAY_URL:process.env.SUSH_RELAY_URL,SUSH_RELAY_TOKEN:process.env.SUSH_RELAY_TOKEN});
   res.statusCode=response.status;
   response.headers.forEach((value,name)=>res.setHeader(name,value));
   res.end(Buffer.from(await response.arrayBuffer()));

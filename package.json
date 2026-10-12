@@ -6,6 +6,8 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "dev": "node scripts/dev.mjs",
+    "start": "node scripts/start.mjs",
+    "relay": "node scripts/relay.mjs",
     "build": "node scripts/build.mjs",
     "validate": "node scripts/validate-artifact.mjs",
     "test": "node --test tests/*.test.mjs",

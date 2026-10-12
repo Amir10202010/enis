@@ -1,0 +1,7 @@
+.git
+.tools
+.env*
+outputs
+site.tar.gz
+public
+dist
