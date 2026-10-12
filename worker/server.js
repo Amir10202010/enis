@@ -104,6 +104,18 @@ async function key(secret){if(!secret||secret.length<32)throw new AppError('На
 export async function seal(session,secret){const iv=crypto.getRandomValues(new Uint8Array(12)),bytes=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:encoder.encode('enis-session-v1')},await key(secret),encoder.encode(JSON.stringify(session)));return b64(iv)+'.'+b64(new Uint8Array(bytes))}
 export async function unseal(value,secret){try{const [iv,data]=value.split('.'),bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:from64(iv),additionalData:encoder.encode('enis-session-v1')},await key(secret),from64(data)),session=JSON.parse(decoder.decode(bytes));if(session.expires<Date.now())return null;schoolHost(session.host);return session}catch{return null}}
 function cookie(value,request,maxAge=HOURS){return'enis_session='+value+'; Path=/; HttpOnly; SameSite=Strict; Max-Age='+maxAge+(new URL(request.url).protocol==='https:'?'; Secure':'')}
+function pendingCookie(value,request,maxAge=900){return cookie(value,request,maxAge).replace('enis_session=','enis_login=')}
+function schoolIdentity(title,host){const city=title.match(/(?:НИШ|НЗМ)\s+(?:г\.\s*)?([^()]+)/)?.[1]?.trim()||'';return{host,name:clean(title.replace(/^Система управления школой\s*\(|\)$/g,'')),city}}
+export async function startLogin(host){
+  const client=new SchoolClient(host),html=await(await client.request('/root',undefined,'GET')).text();
+  const full=/"FullName":"([^"]+)"/.exec(html)?.[1]||/\<title\>([^<]+)\<\/title\>/i.exec(html)?.[1]||'НИШ';
+  let challenge=null;
+  if(/var IpFromKazakhstan\s*=\s*'False'/i.test(html)){
+    const c=await client.json('/root/Account/RefreshRestoreCaptcha');
+    if(c?.captchaData)challenge={type:Number(c.captchaType),data:c.captchaData};
+  }
+  return{client,school:schoolIdentity(full,client.host),challenge};
+}
 const security={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"};
 const response=(data,status=200,extra={})=>new Response(JSON.stringify(data),{status,headers:{...security,'Content-Type':'application/json; charset=utf-8',...extra}});
 const attempts=new Map();
@@ -119,6 +131,12 @@ export async function handle(request,env,page){
     let input;try{input=JSON.parse(text)}catch{return response({message:'Некорректный запрос.'},400)}
     if(!input||Array.isArray(input)||typeof input!=='object')return response({message:'Некорректный запрос.'},400);
     if(url.pathname==='/api/logout')return response({ok:true},200,{'Set-Cookie':cookie('',request,0)});
+    if(url.pathname==='/api/login/start'){
+      await key(env.SESSION_SECRET);
+      const info=await startLogin(input.school);
+      const token=await seal({host:info.client.host,cookies:info.client.cookies,expires:Date.now()+900000},env.SESSION_SECRET);
+      return response({school:info.school,challenge:info.challenge},200,{'Set-Cookie':pendingCookie(token,request)});
+    }
     if(url.pathname==='/api/login'){
       await key(env.SESSION_SECRET);
       const ip=request.headers.get('cf-connecting-ip')||request.headers.get('x-forwarded-for')?.split(',')[0]||'local';
@@ -127,11 +145,24 @@ export async function handle(request,env,page){
       attempts.set(ip,bucket&&now-bucket.start<60000?{...bucket,count:bucket.count+1}:{start:now,count:1});
       if(attempts.size>1000)for(const[k,v]of attempts)if(now-v.start>60000)attempts.delete(k);
       if(!/^\d{12}$/.test(input.iin||'')||typeof input.password!=='string'||!input.password||input.password.length>256)throw new AppError('Введите ИИН из 12 цифр и пароль.',400,'VALIDATION');
-      const client=new SchoolClient(input.school);
-      await(await client.request('/root',undefined,'GET')).text();
-      let result;try{result=await(await client.request('/root/Account/LogOn',{login:input.iin,password:input.password})).json()}catch(e){if(e instanceof AppError)throw e;throw new AppError('Не удалось войти в СУШ.')}
+      const pending=/(?:^|;\s*)enis_login=([^;]+)/.exec(request.headers.get('cookie')||'')?.[1];
+      const state=pending?await unseal(pending,env.SESSION_SECRET):null;
+      const client=new SchoolClient(input.school,state?.host===schoolHost(input.school)?state.cookies:{});
+      if(!state||state.host!==client.host)await(await client.request('/root',undefined,'GET')).text();
+      const parameters={login:input.iin,password:input.password};
+      for(const field of ['captchaInput','twoFactorAuthCode','application2FACode'])if(typeof input[field]==='string'&&input[field].length<=4096)parameters[field]=input[field];
+      let result;try{result=await(await client.request('/root/Account/LogOn',parameters)).json()}catch(e){if(e instanceof AppError)throw e;throw new AppError('Не удалось войти в СУШ.')}
       input.password='';input.iin='';
-      if(!result.success){if(/captcha|TwoFactor|NeedChangePassword/i.test(JSON.stringify(result.data||{})))throw new AppError('СУШ требует дополнительную проверку. Войдите на сайте школы.',409,'VERIFICATION');throw new AppError(clean(result.message)||'Проверьте ИИН и пароль.',401,'LOGIN')}
+      if(!result.success){
+        const d=result.data,message=clean(result.message)||'Проверьте ИИН и пароль.';
+        let challenge=null;
+        if(d?.captchaData)challenge={type:Number(d.captchaType),data:d.captchaData};
+        else if(d==='TwoFactorAuth')challenge={type:'sms'};
+        else if(d?.needApplication2FA)challenge={type:'authenticator'};
+        if(challenge){const token=await seal({host:client.host,cookies:client.cookies,expires:Date.now()+900000},env.SESSION_SECRET);return response({message,code:'CHALLENGE',challenge,school:client.host},409,{'Set-Cookie':pendingCookie(token,request)})}
+        if(d==='NeedChangePassword')throw new AppError('СУШ требует сменить пароль. Сделайте это на сайте школы.',409,'VERIFICATION');
+        throw new AppError(message,401,'LOGIN');
+      }
       const token=await seal({host:client.host,cookies:client.cookies,expires:Date.now()+HOURS*1000},env.SESSION_SECRET);
       return response({ok:true},200,{'Set-Cookie':cookie(token,request)});
     }
