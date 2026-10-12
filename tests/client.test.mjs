@@ -15,6 +15,13 @@ test('client calculator handles a future SOR and minimum threshold consistently'
 });
 
 const sortSubjects=new Function('subjects','mode',fn('orderedSubjects')+';return orderedSubjects(subjects,mode);');
+test('unused zero-weight SOCH does not create controls or consume forecast points',()=>{
+  const getRows=new Function('selected',fn('sochRows')+';return sochRows();');
+  const unused={groups:[{kind:'soch',weight:0,rows:[{key:'unused',max:40}]}]};
+  assert.deepEqual(getRows(unused),[]);
+  unused.groups.push({kind:'soch',weight:50,rows:[{key:'active',max:20}]});
+  assert.deepEqual(getRows(unused).map(r=>r.key),['active']);
+});
 const sortFixture=[
   {name:'Биология',score:0,hasData:true},
   {name:'Математика',score:85,hasData:true},
