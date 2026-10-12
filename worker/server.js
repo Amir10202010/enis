@@ -67,8 +67,42 @@ export function calculate(subject,changes={}){
   return has?Math.round(total*100)/100:null;
 }
 async function mapLimit(items,limit,fn){const out=new Array(items.length);let index=0;await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{while(index<items.length){const i=index++;out[i]=await fn(items[i],i)}}));return out}
-export async function loadDashboard(client,selection={}){
-  const years=(await client.json('/Ref/GetSchoolYears',{fullData:true})||[]).map(y=>({id:y.Id,name:name(y.Name).replace(/ учебный год$/,''),actual:!!y.Data?.IsActual}));
+async function studentContext(client,periodId){
+  let parallels;
+  try{parallels=await client.json('/JceDiary/GetParallels',{periodId})}
+  catch(error){
+    // СУШ returns this exact response when the student has no enrollment in a period.
+    if(error.code==='UPSTREAM'&&error.status===502&&error.message==='Не удалось получить список параллелей')return null;
+    throw error;
+  }
+  if(!parallels?.length)return null;
+  if(parallels.length!==1)throw new AppError('Войдите с аккаунтом ученика.',409,'STUDENT_ACCOUNT');
+  const parallel=parallels[0],klasses=await client.json('/JceDiary/GetKlasses',{periodId,parallelId:parallel.Id});
+  if(!klasses?.length)return null;
+  if(klasses.length!==1)throw new AppError('Войдите с аккаунтом ученика.',409,'STUDENT_ACCOUNT');
+  const klass=klasses[0];let students;
+  try{students=await client.json('/JceDiary/GetStudents',{periodId,klassId:klass.Id})}
+  catch(error){
+    if(error.code==='UPSTREAM'&&error.status===502&&error.message==='Не удалось загрузить список учеников для данного класса')return null;
+    throw error;
+  }
+  if(!students?.length)return null;
+  if(students.length!==1)throw new AppError('Войдите с аккаунтом ученика.',409,'STUDENT_ACCOUNT');
+  return{parallel,klass,student:students[0]};
+}
+export async function studentYears(client,years){
+  const enrolled=await mapLimit(years,4,async year=>{
+    const periods=await client.json('/Ref/GetPeriods',{schoolYearId:year.id})||[];
+    // Check every quarter so enrollment for only part of a year is retained.
+    for(const period of periods)if(await studentContext(client,period.Id))return year;
+    return null;
+  });
+  return enrolled.filter(Boolean);
+}
+export async function loadDashboard(client,selection={},knownYearIds){
+  const allYears=(await client.json('/Ref/GetSchoolYears',{fullData:true})||[]).map(y=>({id:y.Id,name:name(y.Name).replace(/ учебный год$/,''),actual:!!y.Data?.IsActual}));
+  const years=knownYearIds?allYears.filter(y=>knownYearIds.includes(y.id)):await studentYears(client,allYears);
+  if(!years.length)throw new AppError('В СУШ пока нет учебных годов для этого ученика.',404,'NO_DATA');
   const year=selection.year?years.find(y=>y.id===selection.year):years.find(y=>y.actual)||years[0];
   if(!year)throw new AppError('Учебный год не найден.',400);
   const periods=(await client.json('/Ref/GetPeriods',{schoolYearId:year.id})||[]).map(p=>({id:p.Id,name:name(p.Name),number:+(/\d+/.exec(name(p.Name))?.[0]||0)})).sort((a,b)=>a.number-b.number);
@@ -77,16 +111,9 @@ export async function loadDashboard(client,selection={}){
   const period=selection.period?periods.find(p=>p.id===selection.period):periods.find(p=>p.number===(year.actual?quarter:4))||periods[0];
   if(!period)throw new AppError('Четверть не найдена.',400);
   const base={years,year:year.id,periods,period:period.id,updatedAt:new Date().toISOString(),subjects:[]};
-  const parallels=await client.json('/JceDiary/GetParallels',{periodId:period.id});
-  if(!parallels?.length)return{...base,empty:true};
-  if(parallels.length!==1)throw new AppError('Войдите с аккаунтом ученика.',409,'STUDENT_ACCOUNT');
-  const parallel=parallels[0],klasses=await client.json('/JceDiary/GetKlasses',{periodId:period.id,parallelId:parallel.Id});
-  if(!klasses?.length)return{...base,empty:true};
-  if(klasses.length!==1)throw new AppError('Войдите с аккаунтом ученика.',409,'STUDENT_ACCOUNT');
-  const klass=klasses[0],students=await client.json('/JceDiary/GetStudents',{periodId:period.id,klassId:klass.Id});
-  if(!students?.length)return{...base,empty:true};
-  if(students.length!==1)throw new AppError('Войдите с аккаунтом ученика.',409,'STUDENT_ACCOUNT');
-  const student=students[0];
+  const context=await studentContext(client,period.id);
+  if(!context)return{...base,empty:true};
+  const {parallel,klass,student}=context;
   // IDs are resolved from the authenticated student's access, never from browser input.
   const entry=await client.json('/JceDiary/GetJceDiary',{periodId:period.id,parallelId:parallel.Id,klassId:klass.Id,studentId:student.Id});
   if(!entry?.Url)throw new AppError('СУШ не открыл дневник.');
@@ -182,7 +209,9 @@ export async function handle(request,env,page){
     if(!session)throw new AppError('Войдите в дневник.',401,'SESSION');
     if(url.pathname==='/api/dashboard'){
       if((input.year&&typeof input.year!=='string')||(input.period&&typeof input.period!=='string'))throw new AppError('Некорректный период.',400);
-      const client=new SchoolClient(session.host,session.cookies,env),dashboard=await loadDashboard(client,{year:input.year,period:input.period}),token=await seal({...session,cookies:client.cookies},env.SESSION_SECRET);
+      const cached=Array.isArray(session.yearIds)&&Date.now()-session.yearsCheckedAt<60*60*1000;
+      const client=new SchoolClient(session.host,session.cookies,env),dashboard=await loadDashboard(client,{year:input.year,period:input.period},cached?session.yearIds:undefined);
+      const token=await seal({...session,cookies:client.cookies,yearIds:dashboard.years.map(y=>y.id),yearsCheckedAt:cached?session.yearsCheckedAt:Date.now()},env.SESSION_SECRET);
       return response(dashboard,200,{'Set-Cookie':cookie(token,request,Math.max(0,Math.floor((session.expires-Date.now())/1000)))});
     }
     return response({message:'Не найдено.'},404);
