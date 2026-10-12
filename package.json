@@ -1,0 +1,14 @@
+{
+  "name": "enis-diary",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "node scripts/build.mjs",
+    "validate": "node scripts/validate-artifact.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check": "node --check worker/server.js && node --check worker/page.js && node --check api/index.js"
+  }
+}

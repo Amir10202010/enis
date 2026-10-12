@@ -1,0 +1,7 @@
+dist/
+site.tar.gz
+.env
+.env.*
+!.env.example
+outputs/
+public/
