@@ -9,11 +9,12 @@ const name = value => typeof value === 'string' ? value : value?.['ru-ru'] || va
 const clean = value => String(value || '').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,240);
 // All caches are bounded and optional: correctness never depends on a warm isolate.
 function limiter(limit,maxQueued=1024){
-  let active=0;const waiting=[];
+  const active=new Set(),waiting=[];
   return async fn=>{
-    if(active>=limit){if(waiting.length>=maxQueued)throw new AppError('СУШ занят. Попробуйте через несколько секунд.',503,'BUSY');await new Promise(resolve=>waiting.push(resolve))}
-    else active++;
-    try{return await fn()}finally{const next=waiting.shift();if(next)next();else active--}
+    const ticket={expires:Date.now()+45000};if(waiting.length>=maxQueued)throw new AppError('СУШ занят. Попробуйте через несколько секунд.',503,'BUSY');waiting.push(ticket);
+    while(true){const now=Date.now();for(const slot of active)if(slot.expires<=now)active.delete(slot);for(let i=waiting.length-1;i>=0;i--)if(waiting[i].expires<=now)waiting.splice(i,1);if(ticket.expires<=now)throw new AppError('СУШ занят. Попробуйте ещё раз.',503,'BUSY');if(active.size<limit&&waiting[0]===ticket)break;await new Promise(resolve=>setTimeout(resolve,10))}
+    waiting.shift();ticket.expires=Date.now()+35000;active.add(ticket);
+    try{return await fn()}finally{active.delete(ticket)}
   };
 }
 class MemoryCache{
@@ -22,8 +23,21 @@ class MemoryCache{
   delete(key){const entry=this.entries.get(key);if(entry)this.bytes-=entry.bytes;this.entries.delete(key);}
   set(key,value,ttl){const bytes=encoder.encode(JSON.stringify(value)).byteLength;this.delete(key);if(bytes>this.maxBytes)return;for(const[k,v]of this.entries)if(v.expires<=Date.now())this.delete(k);while(this.entries.size>=this.maxEntries||this.bytes+bytes>this.maxBytes)this.delete(this.entries.keys().next().value);this.entries.set(key,{value,bytes,expires:Date.now()+ttl});this.bytes+=bytes;}
 }
-const references=new MemoryCache(256,2*1024*1024),dashboards=new MemoryCache(128,8*1024*1024),yearHistory=new MemoryCache(128,1024*1024);
-const hostLimits=new Map(),studentLimits=new Map(),referenceRequests=new Map(),dashboardRequests=new Map(),sessionQueues=new Map(),yearRequests=new Map();
+const references=new MemoryCache(256,2*1024*1024),dashboards=new MemoryCache(128,8*1024*1024),yearHistory=new MemoryCache(128,1024*1024),subjectCache=new MemoryCache(512,8*1024*1024),diaryStates=new MemoryCache(128,1024*1024);
+const hostLimits=new Map(),studentLimits=new Map(),referenceRequests=new Map(),dashboardRequests=new Map(),sessionQueues=new Map(),yearRequests=new Map(),subjectRequests=new Map();
+function sessionQueue(identity){
+  if(sessionQueues.has(identity))return sessionQueues.get(identity);
+  if(sessionQueues.size>=128)throw new AppError('Сервер занят. Попробуйте через несколько секунд.',503,'BUSY');
+  let active=null;const waiting=[];
+  const queue={get idle(){return!active&&waiting.length===0},promote(tag){for(const item of waiting)if(item.tag===tag)item.priority=0},async run(fn,priority=0,tag=''){
+    const ticket={priority,tag,expires:Date.now()+45000};waiting.push(ticket);
+    // Wait in this invocation's own I/O context; Workers cannot wake a foreign resolver safely.
+    while(true){const now=Date.now();if(active?.expires<=now)active=null;for(let i=waiting.length-1;i>=0;i--)if(waiting[i].expires<=now)waiting.splice(i,1);waiting.sort((a,b)=>a.priority-b.priority);if(ticket.expires<=now)throw new AppError('СУШ занят. Попробуйте ещё раз.',503,'BUSY');if(!active&&waiting[0]===ticket)break;await new Promise(resolve=>setTimeout(resolve,10))}
+    waiting.shift();ticket.expires=Date.now()+35000;active=ticket;
+    try{return await fn()}finally{if(active===ticket)active=null}
+  }};
+  sessionQueues.set(identity,queue);return queue;
+}
 function schoolLimit(host){
   let run=hostLimits.get(host);
   if(!run){if(hostLimits.size>=32)throw new AppError('Сервер занят. Попробуйте позже.',503,'BUSY');hostLimits.set(host,run=limiter(18))}
@@ -136,8 +150,8 @@ async function studentContext(client,periodId){
   if(students.length!==1)throw new AppError('Войдите с аккаунтом ученика.',409,'STUDENT_ACCOUNT');
   return{parallel,klass,student:students[0]};
 }
-export async function studentYears(client,years){
-  const enrolled=await mapLimit(years,4,async year=>{
+export async function studentYears(client,years,limit=4){
+  const enrolled=await mapLimit(years,limit,async year=>{
     const periods=await client.json('/Ref/GetPeriods',{schoolYearId:year.id})||[];
     // Check every quarter so enrollment for only part of a year is retained.
     for(const period of periods)if(await studentContext(client,period.Id))return year;
@@ -153,10 +167,11 @@ export async function loadDashboard(client,selection={},knownYearIds,options={})
   const year=selection.year?available.find(y=>y.id===selection.year):available.find(y=>y.actual)||available[0];
   if(!year)throw new AppError('Учебный год не найден.',400);
   // Load the chosen diary while history is verified, sharing duplicate reads.
-  let history=knownYearIds?Promise.resolve(available):options.deferHistory?null:studentYears(client,allYears);
+  let history=knownYearIds?Promise.resolve(available):options.deferHistory||options.summary?null:studentYears(client,allYears);
   const checkHistory=()=>{if(!history)history=studentYears(client,allYears);history.catch(()=>{});return history};
   if(history)history.catch(()=>{});
   const finish=async dashboard=>{
+    if(options.summary)return{...dashboard,years:knownYearIds?available:[year],yearsLoading:!knownYearIds};
     if(options.deferHistory&&!knownYearIds&&!dashboard.empty){
       // The selected context was verified independently before any grades were read.
       options.deferHistory(checkHistory);
@@ -178,14 +193,31 @@ export async function loadDashboard(client,selection={},knownYearIds,options={})
   if(!period)throw new AppError('Четверть не найдена.',400);
   const base={year:year.id,periods,period:period.id,subjects:[]};
   const context=await studentContext(client,period.id);
-  if(!context)return finish({...base,updatedAt:new Date().toISOString(),empty:true});
+  if(!context){
+    if(options.summary&&!knownYearIds){
+      let enrolled=false;for(const other of periods)if(other.id!==period.id&&await studentContext(client,other.id)){enrolled=true;break}
+      if(!enrolled){if(selection.year)throw new AppError('Учебный год не найден.',400);const years=await checkHistory();if(!years.length)throw new AppError('В СУШ пока нет учебных годов для этого ученика.',404,'NO_DATA');return loadDashboard(client,{year:(years.find(y=>y.actual)||years[0]).id},years.map(y=>y.id),options)}
+    }
+    return finish({...base,updatedAt:new Date().toISOString(),empty:true});
+  }
   const {parallel,klass,student}=context;
   // IDs are resolved from the authenticated student's access, never from browser input.
   const entry=await client.json('/JceDiary/GetJceDiary',{periodId:period.id,parallelId:parallel.Id,klassId:klass.Id,studentId:student.Id});
   if(!entry?.Url)throw new AppError('СУШ не открыл дневник.');
   await(await client.request(entry.Url,undefined,'GET')).text();
+  options.onDiaryOpened?.({year:year.id,period:period.id,cookies:client.cookies});
   const raw=await client.json('/Jce/Diary/GetSubjects',{start:0,limit:100});
-  const subjects=await mapLimit(raw||[],6,async(s,index)=>{
+  const profile={student:name(student.Name),klass:name(klass.Name),school:name(klass.OrganizationName),city:schoolIdentity(name(klass.OrganizationName),client.host).city};
+  if(options.summary){
+    const access={periodId:period.id,parallelId:parallel.Id,klassId:klass.Id,studentId:student.Id};
+    const subjects=await Promise.all((raw||[]).map((s,index)=>options.summarySubject(s,index,{access,year:year.id,period:period.id})));
+    return finish({...base,...profile,updatedAt:new Date().toISOString(),subjects,detailsPending:subjects.some(s=>!s.detailsLoaded)});
+  }
+  const subjects=await mapLimit(raw||[],6,(s,index)=>loadSubject(client,s,index));
+  return finish({...base,...profile,updatedAt:new Date().toISOString(),subjects});
+  }finally{if(history&&!options.deferHistory)await history.catch(()=>{})}
+}
+async function loadSubject(client,s,index=0){
     const valid=s.JournalId&&!/^0{8}-/.test(s.JournalId);
     const [groups,rawScale]=valid?await settled([mapLimit(s.Evaluations||[],3,async e=>{
       const rows=await client.json('/Jce/Diary/GetResultByEvalution',{journalId:s.JournalId,evalId:e.Id,start:0,limit:100});
@@ -195,10 +227,7 @@ export async function loadDashboard(client,selection={},knownYearIds,options={})
     subject.hasData=groups.some(g=>g.rows.some(r=>r.score!==null&&!r.disabled));
     const local=calculate(subject);
     subject.calculatorSupported=groups.length>0&&groups.every(g=>g.formula===0)&&(local===null||subject.score===null||Math.abs(local-subject.score)<=0.06);
-    return subject;
-  });
-  return finish({...base,updatedAt:new Date().toISOString(),student:name(student.Name),klass:name(klass.Name),school:name(klass.OrganizationName),city:schoolIdentity(name(klass.OrganizationName),client.host).city,subjects});
-  }finally{if(history&&!options.deferHistory)await history.catch(()=>{})}
+    return{...subject,detailsLoaded:true};
 }
 function b64(bytes){let s='';for(const b of bytes)s+=String.fromCharCode(b);return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
 function from64(s){return Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0))}
@@ -208,6 +237,7 @@ export async function seal(session,secret){const iv=crypto.getRandomValues(new U
 export async function unseal(value,secret){try{const [iv,data]=value.split('.'),bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:from64(iv),additionalData:encoder.encode('enis-session-v1')},await key(secret),from64(data)),session=JSON.parse(decoder.decode(bytes));if(session.expires<Date.now())return null;schoolHost(session.host);return session}catch{return null}}
 function cookie(value,request,maxAge=HOURS){return'enis_session='+value+'; Path=/; HttpOnly; SameSite=Strict; Max-Age='+maxAge+(new URL(request.url).protocol==='https:'?'; Secure':'')}
 function pendingCookie(value,request,maxAge=900){return cookie(value,request,maxAge).replace('enis_session=','enis_login=')}
+function historyCookie(value,request,maxAge=3600){return cookie(value,request,maxAge).replace('enis_session=','enis_years=')}
 export function schoolIdentity(title,host){const cities=['Астана','Алматы','Шымкент','Караганда','Кызылорда','Кокшетау','Атырау','Уральск','Тараз','Семей','Павлодар','Актобе','Актау','Костанай','Петропавловск','Талдыкорган','Усть-Каменогорск','Туркестан'];const city=cities.find(c=>title.toLocaleLowerCase().includes(c.toLocaleLowerCase()))||'';return{host,name:clean(title.replace(/^Система управления школой\s*\(|\)$/g,'')),city}}
 export async function startLogin(host,transport={}){
   const client=new SchoolClient(host,{},transport),html=await(await client.request('/root',undefined,'GET')).text();
@@ -248,7 +278,34 @@ function staticResponse(request,body,type,etag,cacheControl){
   return new Response(request.method==='HEAD'?null:body,{headers});
 }
 async function sessionIdentity(session,env){return fingerprint(JSON.stringify([env.SESSION_SECRET,env.SUSH_RELAY_URL||'',env.SUSH_RELAY_TOKEN||'',session.host,session.id||Object.entries(session.cookies).sort(([a],[b])=>a.localeCompare(b))]))}
-const selectionKey=(identity,selection)=>identity+'|'+JSON.stringify([selection.year||'',selection.period||'']);
+const selectionKey=(identity,selection)=>identity+'|'+JSON.stringify([selection.year||'',selection.period||'',!!selection.summary]);
+async function summarySubject(raw,index,access,identity,session,env,refresh){
+  const s={Id:raw.Id||String(index),Name:raw.Name,Score:raw.Score,Mark:raw.Mark,MarkComment:raw.MarkComment,JournalId:raw.JournalId,Evaluations:(raw.Evaluations||[]).map(e=>({Id:e.Id,Type:e.Type,ShortName:e.ShortName,Name:e.Name,Percent:e.Percent,Formula:e.Formula}))};
+  const valid=s.JournalId&&!/^0{8}-/.test(s.JournalId),score=num(s.Score),mark=num(s.Mark)>1?num(s.Mark):null;
+  const detailsToken=valid?await seal({kind:'subject',identity,host:session.host,...access,subject:s,refresh:!!refresh,expires:Math.min(session.expires,Date.now()+5*60*1000)},env.SESSION_SECRET):null;
+  return{id:s.Id,name:name(s.Name),score,mark,comment:clean(s.MarkComment),groups:[],scale:[],hasData:score!==null&&(score>0||mark!==null),calculatorSupported:false,detailsLoaded:!valid,detailsToken};
+}
+async function subjectResult(session,input,env){
+  const identity=await sessionIdentity(session,env),snapshot=typeof input.token==='string'?await unseal(input.token,env.SESSION_SECRET):null;
+  if(!snapshot||snapshot.kind!=='subject'||snapshot.identity!==identity||snapshot.host!==session.host)throw new AppError('Обновите дневник, чтобы загрузить баллы.',410,'DETAILS_TOKEN');
+  const cacheKey=identity+'|'+JSON.stringify([snapshot.year,snapshot.period,snapshot.subject]),pendingKey=cacheKey+(snapshot.refresh?'|refresh':'');
+  const cached=!snapshot.refresh&&subjectCache.get(cacheKey);if(cached)return{subject:cached,cookies:session.cookies,cache:'hit'};
+  const queue=sessionQueue(identity);
+  if(subjectRequests.has(pendingKey)){if(input.foreground)queue.promote(pendingKey);return{...await subjectRequests.get(pendingKey),cache:'coalesced'}}
+  if(subjectRequests.size>=256)throw new AppError('Сервер занят. Попробуйте через несколько секунд.',503,'BUSY');
+  const task=queue.run(async()=>{
+    const ready=!snapshot.refresh&&subjectCache.get(cacheKey);if(ready)return{subject:ready,cookies:session.cookies,cache:'hit'};
+    const state=diaryStates.get(identity),client=new SchoolClient(session.host,state?.cookies||session.cookies,{...env,readLimit:studentLimit(identity),requestSignal:AbortSignal.timeout(18000)});
+    if(state?.year!==snapshot.year||state?.period!==snapshot.period){
+      const entry=await client.json('/JceDiary/GetJceDiary',snapshot.access);if(!entry?.Url)throw new AppError('СУШ не открыл дневник.');
+      await(await client.request(entry.Url,undefined,'GET')).text();diaryStates.set(identity,{year:snapshot.year,period:snapshot.period,cookies:client.cookies},30000);
+    }
+    const subject=await loadSubject(dashboardClient(client),snapshot.subject);
+    subjectCache.set(cacheKey,subject,60000);return{subject,cookies:client.cookies,cache:'miss'};
+  },input.foreground?0:1,pendingKey);
+  subjectRequests.set(pendingKey,task);
+  try{return await task}finally{subjectRequests.delete(pendingKey);if(queue.idle&&sessionQueues.get(identity)===queue)sessionQueues.delete(identity)}
+}
 function withHistory(result,identity){const proof=yearHistory.get(identity);return proof?{...result,yearIds:proof.years.map(y=>y.id),yearsCheckedAt:proof.checkedAt,dashboard:{...result.dashboard,years:proof.years,yearsLoading:false}}:result}
 async function dashboardResult(session,input,env,context){
   const identity=await sessionIdentity(session,env),cacheKey=selectionKey(identity,input),pendingKey=cacheKey+(input.refresh?'|refresh':'');
@@ -257,15 +314,15 @@ async function dashboardResult(session,input,env,context){
   if(cached)return{result:withHistory({...cached,cookies:session.cookies},identity),cache:'hit'};
   if(dashboardRequests.has(pendingKey))return{...await dashboardRequests.get(pendingKey),cache:'coalesced'};
   if(dashboardRequests.size>=128)throw new AppError('Сервер занят. Попробуйте через несколько секунд.',503,'BUSY');
-  const previous=sessionQueues.get(identity)||Promise.resolve();
+  const queue=sessionQueue(identity);
   // СУШ keeps the selected diary in its session. Different quarters must not overlap.
-  const task=previous.catch(()=>{}).then(async()=>{
+  const task=queue.run(async()=>{
     const ready=!input.refresh&&dashboards.get(cacheKey);
     if(ready)return{result:withHistory({...ready,cookies:session.cookies},identity),cache:'hit'};
     const proof=yearHistory.get(identity),verified=Array.isArray(session.yearIds)&&session.yearsCheckedAt>0&&Date.now()-session.yearsCheckedAt<60*60*1000;
     const client=new SchoolClient(session.host,session.cookies,{...env,readLimit:studentLimit(identity),requestSignal:AbortSignal.timeout(30000)});
-    const options={};
-    if(context?.waitUntil&&!proof&&!verified){
+    const options={summary:!!input.summary,onDiaryOpened:state=>diaryStates.set(identity,state,30000),summarySubject:(raw,index,access)=>summarySubject(raw,index,access,identity,session,env,input.refresh)};
+    if(!input.summary&&context?.waitUntil&&!proof&&!verified){
       options.deferHistory=check=>{
         const task=check().then(years=>{if(yearRequests.get(identity)===task)yearHistory.set(identity,{years,checkedAt:Date.now()},Math.min(60*60*1000,session.expires-Date.now()))}).catch(()=>{});
         yearRequests.set(identity,task);context.waitUntil(task.finally(()=>{if(yearRequests.get(identity)===task)yearRequests.delete(identity)}));
@@ -276,13 +333,13 @@ async function dashboardResult(session,input,env,context){
     const dashboard=await loadDashboard(client,{year:input.year,period:input.period},proof?proof.years.map(y=>y.id):verified?session.yearIds:undefined,options);
     const result={dashboard,cookies:client.cookies,yearIds:dashboard.years.map(y=>y.id),yearsCheckedAt:dashboard.yearsLoading?0:proof?.checkedAt||(verified?session.yearsCheckedAt:Date.now())};
     const ttl=Math.min(15000,session.expires-Date.now());
-    if(ttl>0){dashboards.set(cacheKey,result,ttl);dashboards.set(selectionKey(identity,{year:dashboard.year,period:dashboard.period}),result,ttl)}
+    if(ttl>0){dashboards.set(cacheKey,result,ttl);dashboards.set(selectionKey(identity,{year:dashboard.year,period:dashboard.period,summary:input.summary}),result,ttl)}
     return{result,cache:'miss'};
   });
-  const tail=task.then(()=>{},()=>{});sessionQueues.set(identity,tail);dashboardRequests.set(pendingKey,task);
-  try{return await task}finally{dashboardRequests.delete(pendingKey);if(sessionQueues.get(identity)===tail)sessionQueues.delete(identity)}
+  dashboardRequests.set(pendingKey,task);
+  try{return await task}finally{dashboardRequests.delete(pendingKey);if(queue.idle&&sessionQueues.get(identity)===queue)sessionQueues.delete(identity)}
 }
-async function forgetDashboard(session,env){const identity=await sessionIdentity(session,env),prefix=identity+'|';for(const key of dashboards.entries.keys())if(key.startsWith(prefix))dashboards.delete(key);yearHistory.delete(identity);yearRequests.delete(identity);studentLimits.delete(identity)}
+async function forgetDashboard(session,env){const identity=await sessionIdentity(session,env),prefix=identity+'|';for(const cache of[dashboards,subjectCache])for(const key of cache.entries.keys())if(key.startsWith(prefix))cache.delete(key);yearHistory.delete(identity);yearRequests.delete(identity);studentLimits.delete(identity);diaryStates.delete(identity)}
 const attempts=new Map();
 export async function handle(request,env,page,context={}){
   const url=new URL(request.url),started=performance.now();
@@ -305,8 +362,8 @@ export async function handle(request,env,page,context={}){
     if(!input||Array.isArray(input)||typeof input!=='object')return response({message:'Некорректный запрос.'},400);
     if(url.pathname==='/api/logout'){
       const value=/(?:^|;\s*)enis_session=([^;]+)/.exec(request.headers.get('cookie')||'')?.[1],session=value?await unseal(value,env.SESSION_SECRET):null;
-      if(session)await forgetDashboard(session,env);
-      return response({ok:true},200,{'Set-Cookie':cookie('',request,0)});
+      if(session&&!session.kind&&session.cookies)await forgetDashboard(session,env);
+      const result=response({ok:true},200,{'Set-Cookie':cookie('',request,0)});result.headers.append('Set-Cookie',historyCookie('',request,0));return result;
     }
     if(url.pathname==='/api/login/start'){
       await key(env.SESSION_SECRET);
@@ -345,7 +402,16 @@ export async function handle(request,env,page,context={}){
     }
     const value=/(?:^|;\s*)enis_session=([^;]+)/.exec(request.headers.get('cookie')||'')?.[1];
     const session=value?await unseal(value,env.SESSION_SECRET):null;
-    if(!session)throw new AppError('Войдите в дневник.',401,'SESSION');
+    if(!session||session.kind||!session.cookies||typeof session.cookies!=='object'||Array.isArray(session.cookies))throw new AppError('Войдите в дневник.',401,'SESSION');
+    const historyValue=/(?:^|;\s*)enis_years=([^;]+)/.exec(request.headers.get('cookie')||'')?.[1],storedHistory=historyValue?await unseal(historyValue,env.SESSION_SECRET):null;
+    if(storedHistory?.kind==='years'&&storedHistory.identity===await sessionIdentity(session,env)&&Array.isArray(storedHistory.yearIds)){session.yearIds=storedHistory.yearIds;session.yearsCheckedAt=storedHistory.checkedAt}
+    if(url.pathname==='/api/subject'){
+      if(typeof input.token!=='string'||input.token.length>7500||(input.foreground!==undefined&&typeof input.foreground!=='boolean'))throw new AppError('Некорректный запрос баллов.',400);
+      const {subject,cookies,cache}=await subjectResult(session,input,env);
+      const extra={'X-Enis-Cache':cache,'Server-Timing':'app;dur='+(performance.now()-started).toFixed(1)};
+      if(JSON.stringify(cookies)!==JSON.stringify(session.cookies))extra['Set-Cookie']=cookie(await seal({...session,cookies},env.SESSION_SECRET),request,Math.max(0,Math.floor((session.expires-Date.now())/1000)));
+      return response({subject},200,extra);
+    }
     if(url.pathname==='/api/years'){
       const identity=await sessionIdentity(session,env);
       if(yearRequests.has(identity))await yearRequests.get(identity);
@@ -353,14 +419,17 @@ export async function handle(request,env,page,context={}){
       if(!proof){
         const client=new SchoolClient(session.host,session.cookies,{...env,readLimit:studentLimit(identity),requestSignal:AbortSignal.timeout(30000)}),reader=dashboardClient(client);
         const allYears=(await reader.json('/Ref/GetSchoolYears',{fullData:true})||[]).map(y=>({id:y.Id,name:name(y.Name).replace(/ учебный год$/,''),actual:!!y.Data?.IsActual}));
-        proof={years:await studentYears(reader,allYears),checkedAt:Date.now()};cookies=client.cookies;
+        const verified=Array.isArray(session.yearIds)&&session.yearsCheckedAt>0&&Date.now()-session.yearsCheckedAt<3600000;
+        proof={years:verified?allYears.filter(y=>session.yearIds.includes(y.id)):await studentYears(reader,allYears,input.background?1:4),checkedAt:verified?session.yearsCheckedAt:Date.now()};cookies=client.cookies;
         yearHistory.set(identity,proof,Math.min(60*60*1000,session.expires-Date.now()));
       }
       const token=await seal({...session,cookies,yearIds:proof.years.map(y=>y.id),yearsCheckedAt:proof.checkedAt},env.SESSION_SECRET);
-      return response({years:proof.years},200,{'Set-Cookie':cookie(token,request,Math.max(0,Math.floor((session.expires-Date.now())/1000)))});
+      const result=response({years:proof.years},200,{'Set-Cookie':cookie(token,request,Math.max(0,Math.floor((session.expires-Date.now())/1000)))});
+      const proofToken=await seal({kind:'years',identity,host:session.host,yearIds:proof.years.map(y=>y.id),checkedAt:proof.checkedAt,expires:Math.min(session.expires,proof.checkedAt+3600000)},env.SESSION_SECRET);
+      result.headers.append('Set-Cookie',historyCookie(proofToken,request));return result;
     }
     if(url.pathname==='/api/dashboard'){
-      if((input.year&&typeof input.year!=='string')||(input.period&&typeof input.period!=='string')||(input.refresh!==undefined&&typeof input.refresh!=='boolean'))throw new AppError('Некорректный период.',400);
+      if((input.year&&typeof input.year!=='string')||(input.period&&typeof input.period!=='string')||(input.refresh!==undefined&&typeof input.refresh!=='boolean')||(input.summary!==undefined&&typeof input.summary!=='boolean'))throw new AppError('Некорректный период.',400);
       const {result,cache}=await dashboardResult(session,input,env,context);
       const token=await seal({...session,cookies:result.cookies,yearIds:result.yearIds,yearsCheckedAt:result.yearsCheckedAt},env.SESSION_SECRET);
       return response(result.dashboard,200,{'Set-Cookie':cookie(token,request,Math.max(0,Math.floor((session.expires-Date.now())/1000))),'X-Enis-Cache':cache,'Server-Timing':'app;dur='+(performance.now()-started).toFixed(1)});

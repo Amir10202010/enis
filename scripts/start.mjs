@@ -9,7 +9,8 @@ const server=createServer(async(req,res)=>{
     const body=Buffer.concat(chunks),proto=String(req.headers['x-forwarded-proto']||'http').split(',')[0].trim();
     const request=new Request(proto+'://'+req.headers.host+req.url,{method:req.method,headers:req.headers,...(body.length?{body}:{})});
     const response=await worker.fetch(request,env);
-    res.writeHead(response.status,Object.fromEntries(response.headers));res.end(Buffer.from(await response.arrayBuffer()));
+    const responseHeaders=Object.fromEntries(response.headers),cookies=response.headers.getSetCookie();if(cookies.length)responseHeaders['set-cookie']=cookies;
+    res.writeHead(response.status,responseHeaders);res.end(Buffer.from(await response.arrayBuffer()));
   }catch{res.writeHead(500,{'Cache-Control':'no-store'});res.end('Server error')}
 });
 server.requestTimeout=60000;server.headersTimeout=15000;server.keepAliveTimeout=5000;
