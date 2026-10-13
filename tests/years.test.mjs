@@ -97,7 +97,7 @@ test('verified year cache stays in the authenticated session and is reused per s
   const before=a.calls.filter(c=>c.path==='/Ref/GetPeriods').length;
   const second=await handle(request(token,{year:'older',period:'older:4',yearIds:['unrelated']}),{SESSION_SECRET:secret},'');
   assert.equal(second.status,200);
-  assert.equal(a.calls.filter(c=>c.path==='/Ref/GetPeriods').length-before,1);
+  assert.equal(a.calls.filter(c=>c.path==='/Ref/GetPeriods').length-before,0);
   const other=await handle(request(await seal(session('b'),secret),{year:'older',period:'older:1'}),{SESSION_SECRET:secret},'');
   assert.equal(other.status,200);
   assert.deepEqual((await other.json()).years.map(y=>y.id),['older']);
