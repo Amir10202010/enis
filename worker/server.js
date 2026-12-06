@@ -491,6 +491,55 @@ function duelView(row,side,asks){
   for(const p of pairs){const mine=p[side],theirs=p[other],diff=mine.v-theirs.v,result=Math.abs(diff)<.5?'draw':diff>0?'win':'lose';if(result==='win')me++;else if(result==='lose')rival++;else draw++;const status=asked.get(p.key)||null;subjects.push({key:p.key,name:mine.n,rivalName:theirs.n===mine.n?undefined:theirs.n,result,mine:mine.v,theirs:status==='allowed'?theirs.v:null,ask:status,incoming:incoming.has(p.key)})}
   return{id:row.id,side,status:row.b_key?'active':'waiting',me:side==='a'?row.a_name:row.b_name,rival:side==='a'?row.b_name:row.a_name,period:row.period_label,year:row.year_name,score:{me,rival,draw},subjects,expiresAt:row.expires_at};
 }
+// ---- Live duel updates -------------------------------------------------------------------------
+// Each duel has a Durable Object "room" holding the participants' WebSockets. A change (join, ask,
+// answer, close) pushes one short word to the other side, which then fetches /api/duel/state as
+// before; no grades ever travel over the socket. Sockets hibernate while quiet, so an idle open duel
+// costs nothing. Without the DUEL_ROOMS binding the client keeps polling.
+const DUEL_ID=/^[A-Za-z0-9_-]{16,32}$/;
+function duelRoom(env,id){return env.DUEL_ROOMS.get(env.DUEL_ROOMS.idFromName(id))}
+function duelPing(env,context,id,from,word='changed'){
+  if(!env.DUEL_ROOMS?.idFromName)return;
+  const task=duelRoom(env,id).fetch('https://room/notify?word='+word+(from?'&skip='+from:''),{method:'POST'}).catch(()=>{});
+  try{context?.waitUntil?.(task)}catch{}
+}
+async function duelLive(request,url,env){
+  if(!env.DUEL_ROOMS?.idFromName)return response({message:'Живые дуэли недоступны.',code:'LIVE_OFF'},404);
+  if(request.method!=='GET'||request.headers.get('upgrade')?.toLowerCase()!=='websocket')return response({message:'Нужен WebSocket.'},426);
+  if(request.headers.get('origin')!==url.origin)return response({message:'Запрос отклонён.'},403);
+  const value=readCookie(request,'enis_session'),session=value?await unseal(value,env.SESSION_SECRET):null;
+  if(!session||session.kind||!session.cookies||typeof session.cookies!=='object')return response({message:'Войдите в дневник.',code:'SESSION'},401);
+  const id=url.searchParams.get('id')||'';if(!DUEL_ID.test(id))return response({message:'Дуэль не найдена.'},404);
+  const key=await knownStudent(session,env,request);if(!key)return response({message:'Сначала открой дуэль.',code:'DUEL_UNKNOWN'},409);
+  const db=await duelDb(env),row=await db.prepare('SELECT a_key, b_key FROM duels WHERE id = ? AND expires_at >= ?').bind(id,Date.now()).first();
+  const side=row?.a_key===key?'a':row?.b_key===key?'b':null;
+  if(!side)return response({message:'Это чужая дуэль.',code:'DUEL_FORBIDDEN'},403);
+  return duelRoom(env,id).fetch(new Request('https://room/connect?side='+side,request));
+}
+export class DuelRoom{
+  constructor(ctx){this.ctx=ctx;try{ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping','pong'))}catch{}}
+  async fetch(request){
+    const url=new URL(request.url);
+    if(url.pathname==='/connect'){
+      const side=url.searchParams.get('side');if(side!=='a'&&side!=='b')return new Response('bad side',{status:400});
+      // A participant may have a few tabs; drop the oldest beyond four per side.
+      const mine=this.ctx.getWebSockets(side);for(const old of mine.slice(0,Math.max(0,mine.length-3)))try{old.close(1000,'replaced')}catch{}
+      const [client,server]=Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server,[side]);
+      return new Response(null,{status:101,webSocket:client});
+    }
+    if(url.pathname==='/notify'&&request.method==='POST'){
+      const word=url.searchParams.get('word')==='closed'?'closed':'changed',skip=url.searchParams.get('skip');
+      const targets=skip==='a'?this.ctx.getWebSockets('b'):skip==='b'?this.ctx.getWebSockets('a'):this.ctx.getWebSockets();
+      for(const ws of targets){try{ws.send(word);if(word==='closed')ws.close(1000,'closed')}catch{}}
+      return new Response(null,{status:204});
+    }
+    return new Response('not found',{status:404});
+  }
+  webSocketMessage(){}
+  webSocketClose(ws,code){try{ws.close(code===1005||code===1006?1000:code,'bye')}catch{}}
+  webSocketError(ws){try{ws.close(1011,'error')}catch{}}
+}
 async function duelRoute(path,input,session,env,context,request){
   const db=await duelDb(env),now=Date.now(),id=typeof input.id==='string'&&/^[A-Za-z0-9_-]{16,32}$/.test(input.id)?input.id:null;
   const own=async(selection)=>{const {result}=await dashboardResult(session,{year:selection.year,period:selection.period,summary:true},env,context,request);return result.dashboard};
@@ -522,6 +571,7 @@ async function duelRoute(path,input,session,env,context,request){
     const subjects=duelSubjects(dashboard);if(subjects.length<2)throw new AppError('В этой четверти пока мало оценок для дуэли.',409,'DUEL_EMPTY');
     const joined=await db.prepare('UPDATE duels SET b_key = ?, b_name = ?, b_subjects = ? WHERE id = ? AND b_key IS NULL').bind(key,firstName(dashboard.student),JSON.stringify(subjects),id).run();
     if(!joined.meta?.changes)throw new AppError('В этой дуэли уже есть соперник.',409,'DUEL_TAKEN');
+    duelPing(env,context,id,'b');
     return{ok:true};
   }
   if(!side){
@@ -532,12 +582,13 @@ async function duelRoute(path,input,session,env,context,request){
   if(path==='ask'){
     if(!row.b_key)throw new AppError('Соперник ещё не принял дуэль.',409,'DUEL_WAITING');
     if(!subject||!pairSubjects(JSON.parse(row.a_subjects),JSON.parse(row.b_subjects)).some(p=>p.key===subject))throw new AppError('Такого предмета нет у обоих.',400);
-    await db.prepare("INSERT INTO duel_asks (duel_id, side, subject, status, at) VALUES (?, ?, ?, 'pending', ?) ON CONFLICT (duel_id, side, subject) DO NOTHING").bind(id,side,subject,now).run();
+    await db.prepare("INSERT INTO duel_asks (duel_id, side, subject, status, at) VALUES (?, ?, ?, 'pending', ?) ON CONFLICT (duel_id, side, subject) DO NOTHING").bind(id,side,subject,now).run();duelPing(env,context,id,side);
   }else if(path==='answer'){
     if(typeof input.allow!=='boolean'||!subject)throw new AppError('Некорректный ответ.',400);
-    await db.prepare("UPDATE duel_asks SET status = ?, at = ? WHERE duel_id = ? AND side = ? AND subject = ? AND status = 'pending'").bind(input.allow?'allowed':'denied',now,id,side==='a'?'b':'a',subject).run();
+    await db.prepare("UPDATE duel_asks SET status = ?, at = ? WHERE duel_id = ? AND side = ? AND subject = ? AND status = 'pending'").bind(input.allow?'allowed':'denied',now,id,side==='a'?'b':'a',subject).run();duelPing(env,context,id,side);
   }else if(path==='close'){
     await db.batch([db.prepare('DELETE FROM duel_asks WHERE duel_id = ?').bind(id),db.prepare('DELETE FROM duels WHERE id = ?').bind(id)]);
+    duelPing(env,context,id,null,'closed');
     return{closed:true};
   }else if(path!=='state')throw new AppError('Не найдено.',404);
   const asks=(await db.prepare('SELECT side, subject, status FROM duel_asks WHERE duel_id = ?').bind(id).all()).results||[];
@@ -567,6 +618,7 @@ async function handleRequest(request,env,page,context){
   }
   if(!url.pathname.startsWith('/api/'))return response({message:'Не найдено.'},404);
   try{
+    if(url.pathname==='/api/duel/live')return await duelLive(request,url,env);
     if(request.method!=='POST')return response({message:'Метод не поддерживается.'},405);
     if(request.headers.get('origin')!==url.origin||!request.headers.get('content-type')?.startsWith('application/json'))return response({message:'Запрос отклонён.'},403);
     const text=await request.text();if(text.length>8192)return response({message:'Слишком большой запрос.'},413);

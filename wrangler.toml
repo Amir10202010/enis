@@ -11,3 +11,12 @@ build = { command = "npm run build" }
 binding = "DUELS"
 database_name = "enis-duels"
 database_id = "c99df6af-526f-40fc-b410-1c8998261ac7"
+
+# Live duel updates: one Durable Object room per duel holds the WebSockets (free plan: SQLite class).
+[[durable_objects.bindings]]
+name = "DUEL_ROOMS"
+class_name = "DuelRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DuelRoom"]
