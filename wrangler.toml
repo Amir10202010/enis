@@ -1,0 +1,7 @@
+# Cloudflare Workers deployment. Build first: npm run build
+name = "enis"
+main = "dist/server/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+build = { command = "npm run build" }
