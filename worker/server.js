@@ -720,5 +720,5 @@ async function handleRequest(request,env,page,context){
       return reply;
     }
     return response({message:'Не найдено.'},404);
-  }catch(error){const safe=error instanceof AppError;return response({message:safe?error.message:'СУШ не отвечает. Попробуйте ещё раз.',code:safe?error.code:'NETWORK'},safe?error.status:502,safe&&error.status===401&&error.code==='SESSION'?{'Set-Cookie':cookie('',request,0)}:{})}
+  }catch(error){const safe=error instanceof AppError;if(!safe)console.error('enis unexpected',url.pathname,error?.name,String(error?.message||'').slice(0,200),String(error?.stack||'').split('\n').slice(1,4).join(' | '));return response({message:safe?error.message:'СУШ не отвечает. Попробуйте ещё раз.',code:safe?error.code:'NETWORK'},safe?error.status:502,safe&&error.status===401&&error.code==='SESSION'?{'Set-Cookie':cookie('',request,0)}:{})}
 }
