@@ -135,12 +135,16 @@ const css=String.raw`
 .duel-ask .yes{background:#9dceb5;color:#0e2119}.duel-ask .no{background:#ffffff14;color:#fff}
 .arena-foot{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:center;padding:14px;pointer-events:none}
 .arena-foot button{pointer-events:auto;height:34px;padding:0 14px;border-radius:999px;border:0;background:#ffffff12;color:#ffffffb0;font:inherit;font-size:13px;font-weight:700;cursor:pointer}
-.install-tip{display:flex;align-items:center;gap:12px;margin:18px 0 6px;padding:12px 12px 12px 14px;border-radius:18px;background:linear-gradient(120deg,#1d2236,#1a2224);border:1px solid #343c51;animation:w-in .5s ease-out both}
+.install-tip{position:fixed;z-index:60;left:50%;bottom:calc(16px + env(safe-area-inset-bottom));width:min(420px,calc(100% - 24px));display:flex;align-items:center;gap:12px;padding:12px 10px 12px 12px;border-radius:20px;background:linear-gradient(120deg,#1f2540f2,#1a2527f2);border:1px solid #3a4360;box-shadow:0 18px 50px #0009;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);transform:translate(-50%,0);animation:it-in .55s cubic-bezier(.2,1.3,.4,1) both}
+.install-tip.out{animation:it-out .3s ease-in both}
 .install-tip.hidden{display:none}
-.install-tip img{width:40px;height:40px;border-radius:11px}
-.install-tip div{flex:1;font-size:13px;font-weight:750;line-height:1.3}.install-tip small{display:block;color:var(--muted);font-weight:600;font-size:12px}
-.install-tip .go{height:36px;padding:0 14px;border-radius:11px;border:0;background:#c4c9ff;color:#151827;font:inherit;font-weight:800;font-size:13px;cursor:pointer}
-.install-tip .x{width:30px;height:30px;border:0;border-radius:50%;background:transparent;color:var(--muted);display:grid;place-items:center;cursor:pointer}.install-tip .x svg{width:14px;height:14px}
+@keyframes it-in{from{opacity:0;transform:translate(-50%,120%)}to{opacity:1;transform:translate(-50%,0)}}
+@keyframes it-out{to{opacity:0;transform:translate(-50%,120%)}}
+.install-tip img{width:44px;height:44px;border-radius:12px;flex:none;box-shadow:0 4px 14px #0006}
+.install-tip div{flex:1;min-width:0;font-size:14px;font-weight:800;line-height:1.3}.install-tip small{display:block;color:var(--muted);font-weight:600;font-size:12px}
+.install-tip .go{height:38px;padding:0 15px;border-radius:12px;border:0;background:#c4c9ff;color:#151827;font:inherit;font-weight:800;font-size:13px;cursor:pointer;flex:none}
+.install-tip .x{width:30px;height:30px;border:0;border-radius:50%;background:transparent;color:var(--muted);display:grid;place-items:center;cursor:pointer;flex:none}.install-tip .x svg{width:14px;height:14px}
+@media (prefers-reduced-motion:reduce){.install-tip,.install-tip.out{animation:none}}
 .ios-steps{display:flex;flex-direction:column;gap:12px;width:100%;max-width:300px;text-align:left}
 .ios-steps div{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:14px;background:#ffffff10;font-size:15px;font-weight:700}
 .ios-steps b{width:28px;height:28px;border-radius:50%;background:#c4c9ff;color:#151827;display:grid;place-items:center;flex-shrink:0}
@@ -241,9 +245,16 @@ const standalone=matchMedia('(display-mode: standalone)').matches||navigator.sta
 let installPrompt=null;
 if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost'))addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));
 addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;showInstallTip()});
-addEventListener('appinstalled',()=>{installPrompt=null;$('install-tip')?.classList.add('hidden')});
-function installDismissed(){try{return localStorage.getItem('enis-install-hidden')==='1'}catch{return false}}
-function showInstallTip(){if(standalone||installDismissed()||!data||(!installPrompt&&!isIOS))return;let tip=$('install-tip');if(!tip){tip=document.createElement('div');tip.id='install-tip';tip.className='install-tip';tip.innerHTML='<img src="/icons/icon-192.png" alt=""><div>enis как приложение<small>Открывается одним нажатием</small></div><button class="go" type="button">Установить</button><button class="x" type="button" aria-label="Скрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button>';$('subjects').after(tip);tip.querySelector('.x').onclick=()=>{tip.classList.add('hidden');try{localStorage.setItem('enis-install-hidden','1')}catch{}};tip.querySelector('.go').onclick=async()=>{if(installPrompt){installPrompt.prompt();const choice=await installPrompt.userChoice.catch(()=>null);if(choice?.outcome==='accepted')tip.classList.add('hidden');installPrompt=null}else $('ios-install').classList.remove('hidden')}}tip.classList.remove('hidden')}
+addEventListener('appinstalled',()=>{installPrompt=null;const st=installState();st.done=true;saveInstall(st);hideInstallTip(false)});
+// "Download the app" card: shown now and then, never on the first visit, never inside the installed
+// app. Each dismissal pushes the next showing further away (3, 7, 14 days); after four it stops.
+const INSTALL_WAIT=[0,3,7,14];let installShown=false,installTimer=0;
+function installState(){let st={};try{st=JSON.parse(localStorage.getItem('enis-install')||'{}')||{};if(localStorage.getItem('enis-install-hidden')==='1'&&!st.closed)st.closed=1}catch{}return st}
+function saveInstall(st){try{localStorage.setItem('enis-install',JSON.stringify(st));localStorage.removeItem('enis-install-hidden')}catch{}}
+{const st=installState();st.visits=(st.visits||0)+1;saveInstall(st)}
+function installDue(){const st=installState(),closed=st.closed||0;return!st.done&&(st.visits||0)>=2&&closed<INSTALL_WAIT.length&&Date.now()-(st.last||0)>=INSTALL_WAIT[closed]*864e5}
+function hideInstallTip(save){const tip=$('install-tip');if(!tip||tip.classList.contains('hidden'))return;tip.classList.add('out');setTimeout(()=>tip.classList.add('hidden'),300);if(save){const st=installState();st.closed=(st.closed||0)+1;st.last=Date.now();saveInstall(st)}}
+function showInstallTip(){if(standalone||installShown||!data||(!installPrompt&&!isIOS)||!installDue())return;clearTimeout(installTimer);installTimer=setTimeout(()=>{if(installShown||!$('duel').classList.contains('hidden')||!$('wrapped').classList.contains('hidden'))return;installShown=true;const st=installState();st.last=Date.now();saveInstall(st);const mobile=isIOS||/Android/i.test(navigator.userAgent);let tip=$('install-tip');if(!tip){tip=document.createElement('div');tip.id='install-tip';tip.className='install-tip';tip.setAttribute('role','dialog');tip.setAttribute('aria-label','Скачать приложение');document.body.append(tip)}tip.innerHTML='<img src="/icons/icon-192.png" alt=""><div>Скачай приложение enis<small>'+(mobile?'Дневник в один тап с главного экрана':'Отдельное окно, без вкладок')+'</small></div><button class="go" type="button">Скачать</button><button class="x" type="button" aria-label="Скрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button>';tip.className='install-tip';tip.querySelector('.x').onclick=()=>hideInstallTip(true);tip.querySelector('.go').onclick=async()=>{if(installPrompt){installPrompt.prompt();const choice=await installPrompt.userChoice.catch(()=>null);installPrompt=null;if(choice?.outcome==='accepted'){const st=installState();st.done=true;saveInstall(st);hideInstallTip(false)}else hideInstallTip(true)}else{hideInstallTip(false);$('ios-install').classList.remove('hidden')}}},2500)}
 $('ios-close').onclick=()=>$('ios-install').classList.add('hidden');
 
 // ---------- Hooks into the diary ----------
@@ -251,7 +262,7 @@ $('ios-close').onclick=()=>$('ios-install').classList.add('hidden');
 const baseRenderGpa=renderGpa;renderGpa=function(){baseRenderGpa();$('wrapped-open').classList.toggle('hidden',$('gpa').classList.contains('hidden'))};
 const baseRender=render;render=function(){baseRender();setTimeout(celebrate,300);showInstallTip();if(duel.pending&&data){const id=duel.pending;duel.pending=null;openDuel(id)}};
 const baseUpdateCard=updateSubjectCard;updateSubjectCard=function(s){baseUpdateCard(s);celebrate()};
-const baseShowLogin=showLogin;showLogin=function(){closeWrapped();closeDuel();rememberDuel(null);baseShowLogin()};
+const baseShowLogin=showLogin;showLogin=function(){closeWrapped();closeDuel();clearTimeout(installTimer);hideInstallTip(false);rememberDuel(null);baseShowLogin()};
 document.addEventListener('keydown',e=>{if(!$('wrapped').classList.contains('hidden')){if(e.key==='Escape')closeWrapped();else if(e.key==='ArrowRight')storyShow(story.i+1);else if(e.key==='ArrowLeft')storyShow(story.i-1)}else if(!$('duel').classList.contains('hidden')&&e.key==='Escape')closeDuel()});
 `;
 
