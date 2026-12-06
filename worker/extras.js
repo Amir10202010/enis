@@ -247,13 +247,13 @@ if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostnam
 addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;showInstallTip()});
 addEventListener('appinstalled',()=>{installPrompt=null;const st=installState();st.done=true;saveInstall(st);hideInstallTip(false)});
 // "Download the app" card: shown now and then, never on the first visit, never inside the installed
-// app. Each dismissal pushes the next showing further away (3, 7, 14 days); after four it stops.
-const INSTALL_WAIT=[0,3,7,14];let installShown=false,installTimer=0;
-function installState(){let st={};try{st=JSON.parse(localStorage.getItem('enis-install')||'{}')||{};if(localStorage.getItem('enis-install-hidden')==='1'&&!st.closed)st.closed=1}catch{}return st}
+// app. It comes back every two days, whether it was closed or ignored, until the app is installed.
+const INSTALL_EVERY=2*864e5;let installShown=false,installTimer=0;
+function installState(){let st={};try{st=JSON.parse(localStorage.getItem('enis-install')||'{}')||{};}catch{}return st}
 function saveInstall(st){try{localStorage.setItem('enis-install',JSON.stringify(st));localStorage.removeItem('enis-install-hidden')}catch{}}
 {const st=installState();st.visits=(st.visits||0)+1;saveInstall(st)}
-function installDue(){const st=installState(),closed=st.closed||0;return!st.done&&(st.visits||0)>=2&&closed<INSTALL_WAIT.length&&Date.now()-(st.last||0)>=INSTALL_WAIT[closed]*864e5}
-function hideInstallTip(save){const tip=$('install-tip');if(!tip||tip.classList.contains('hidden'))return;tip.classList.add('out');setTimeout(()=>tip.classList.add('hidden'),300);if(save){const st=installState();st.closed=(st.closed||0)+1;st.last=Date.now();saveInstall(st)}}
+function installDue(){const st=installState();return!st.done&&(st.visits||0)>=2&&Date.now()-(st.last||0)>=INSTALL_EVERY}
+function hideInstallTip(save){const tip=$('install-tip');if(!tip||tip.classList.contains('hidden'))return;tip.classList.add('out');setTimeout(()=>tip.classList.add('hidden'),300);}
 function showInstallTip(){if(standalone||installShown||!data||(!installPrompt&&!isIOS)||!installDue())return;clearTimeout(installTimer);installTimer=setTimeout(()=>{if(installShown||!$('duel').classList.contains('hidden')||!$('wrapped').classList.contains('hidden'))return;installShown=true;const st=installState();st.last=Date.now();saveInstall(st);const mobile=isIOS||/Android/i.test(navigator.userAgent);let tip=$('install-tip');if(!tip){tip=document.createElement('div');tip.id='install-tip';tip.className='install-tip';tip.setAttribute('role','dialog');tip.setAttribute('aria-label','Скачать приложение');document.body.append(tip)}tip.innerHTML='<img src="/icons/icon-192.png" alt=""><div>Скачай приложение enis<small>'+(mobile?'Дневник в один тап с главного экрана':'Отдельное окно, без вкладок')+'</small></div><button class="go" type="button">Скачать</button><button class="x" type="button" aria-label="Скрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button>';tip.className='install-tip';tip.querySelector('.x').onclick=()=>hideInstallTip(true);tip.querySelector('.go').onclick=async()=>{if(installPrompt){installPrompt.prompt();const choice=await installPrompt.userChoice.catch(()=>null);installPrompt=null;if(choice?.outcome==='accepted'){const st=installState();st.done=true;saveInstall(st);hideInstallTip(false)}else hideInstallTip(true)}else{hideInstallTip(false);$('ios-install').classList.remove('hidden')}}},2500)}
 $('ios-close').onclick=()=>$('ios-install').classList.add('hidden');
 
