@@ -341,7 +341,14 @@ async function dashboardResult(session,input,env,context){
 }
 async function forgetDashboard(session,env){const identity=await sessionIdentity(session,env),prefix=identity+'|';for(const cache of[dashboards,subjectCache])for(const key of cache.entries.keys())if(key.startsWith(prefix))cache.delete(key);yearHistory.delete(identity);yearRequests.delete(identity);studentLimits.delete(identity);diaryStates.delete(identity)}
 const attempts=new Map();
-export async function handle(request,env,page,context={}){
+export function handle(request,env,page,context={}){
+  const task=handleRequest(request,env,page,context);
+  // A browser disconnect must not abandon the school's session lock mid-request.
+  // Keep the bounded read and its cleanup alive even when the tab changes quarters.
+  if(context.waitUntil&&/^\/api\/(?:dashboard|subject|years)$/.test(new URL(request.url).pathname))context.waitUntil(task.then(()=>{},()=>{}));
+  return task;
+}
+async function handleRequest(request,env,page,context){
   const url=new URL(request.url),started=performance.now();
   if(url.pathname==='/favicon.svg'){
     const icon='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="20" fill="#abb2f3"/><text x="16" y="47" font-family="Arial" font-weight="bold" font-size="50" fill="#14192d">e</text></svg>';

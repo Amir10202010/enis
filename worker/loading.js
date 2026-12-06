@@ -1,9 +1,9 @@
 // Upgrade only the browser's data-loading code. The source page's HTML/CSS stays intact.
 const state=String.raw`
-const quarterCache=new Map(),yearDefaults=new Map(),subjectLoads=new Map();
+const quarterCache=new Map(),yearDefaults=new Map(),subjectLoads=new Map(),activeRequests=new Set();
 let dashboardController=null,detailsController=null,historyController=null,historyPending=null,sessionRevision=0;
 function quarterKey(value){return JSON.stringify([value.year,value.period])}
-function cancelDataRequests(){dashboardController?.abort();detailsController?.abort();historyController?.abort();subjectLoads.clear();quarterCache.clear();yearDefaults.clear();historyPending=null;sessionRevision++;requestNumber++}
+function cancelDataRequests(){for(const controller of activeRequests)controller.abort();activeRequests.clear();dashboardController?.abort();detailsController?.abort();historyController?.abort();subjectLoads.clear();quarterCache.clear();yearDefaults.clear();historyPending=null;sessionRevision++;requestNumber++}
 function rememberQuarter(ref){const key=quarterKey(ref),old=quarterCache.get(key);quarterCache.delete(key);quarterCache.set(key,{data:ref,at:old?.data===ref?old.at:Date.now()});while(quarterCache.size>20)quarterCache.delete(quarterCache.keys().next().value)}
 function cachedQuarter(selection){const year=selection.year||data?.year,period=selection.period||yearDefaults.get(year);if(!year||!period)return null;const key=quarterKey({year,period}),entry=quarterCache.get(key);if(!entry||Date.now()-entry.at>120000){quarterCache.delete(key);return null}return entry.data}
 function reuseDetails(next,previous,force){if(force||!previous||quarterKey(next)!==quarterKey(previous))return;for(const s of next.subjects){const old=previous.subjects.find(value=>value.id===s.id);if(old?.detailsLoaded&&Date.now()-old.detailsAt<60000&&old.score===s.score&&old.mark===s.mark)Object.assign(s,{groups:old.groups,scale:old.scale,hasData:old.hasData,calculatorSupported:old.calculatorSupported,detailsLoaded:true,detailsAt:old.detailsAt})}}

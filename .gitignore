@@ -6,3 +6,4 @@ site.tar.gz
 outputs/
 public/
 .tools/
+.wrangler/
