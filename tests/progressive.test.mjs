@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {handle,seal,unseal} from '../worker/server.js';
 import {page} from '../worker/page.js';
-import {enhancePage} from '../worker/loading.js';
+import {enhancePage,enhanceLoading} from '../worker/loading.js';
 import {createSchool} from './fixtures/school.mjs';
 const secret='test-progressive-grades-secret-'.repeat(3),origin='https://enis.example';
 const request=(session,body,path='/api/dashboard',history='')=>new Request(origin+path,{method:'POST',headers:{origin,'content-type':'application/json',cookie:'enis_session='+session+(history?'; enis_years='+history:'')},body:JSON.stringify(body)});
@@ -64,9 +64,17 @@ test('enrollment proof survives a later subject response and a cold Worker',asyn
 });
 
 test('browser loading enhancement preserves HTML, CSS and every calculator function',()=>{
-  const enhanced=enhancePage(page),script=enhanced.match(/<script>\n([\s\S]*?)<\/script>/)[1],original=page.match(/<script>\n([\s\S]*?)<\/script>/)[1];
+  const enhanced=enhanceLoading(page),script=enhanced.match(/<script>\n([\s\S]*?)<\/script>/)[1],original=page.match(/<script>\n([\s\S]*?)<\/script>/)[1];
   assert.equal(enhanced.slice(0,enhanced.indexOf('<script>')),page.slice(0,page.indexOf('<script>')));
   assert.equal(enhanced.slice(enhanced.lastIndexOf('</script>')),page.slice(page.lastIndexOf('</script>')));
   for(const name of ['projected','withSoch','thresholds','pointState','changePoint','gradeFor','renderCalc','renderDetails','orderedSubjects','renderSubjects'])assert.equal(script.split('\n').find(s=>s.startsWith('function '+name+'(')),original.split('\n').find(s=>s.startsWith('function '+name+'(')));
   assert(script.includes('summary:true'));assert(script.includes("api('subject'"));assert(script.includes('refresh:true'));new Function(script);
+});
+
+test('extras add Wrapped, duel and confetti without touching the diary markup',()=>{
+  const plain=enhanceLoading(page),full=enhancePage(page),script=full.match(/<script>\n([\s\S]*?)<\/script>/)[1];
+  for(const id of ['id="wrapped"','id="duel"','id="fx"'])assert(full.includes(id),id);
+  assert(full.includes(plain.slice(plain.indexOf('<body'),plain.indexOf('<script>'))),'diary body kept');
+  for(const name of ['openWrapped','openDuel','confetti','celebrate'])assert(script.includes('function '+name+'('),name);
+  new Function(script);
 });

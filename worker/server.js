@@ -435,6 +435,117 @@ async function dashboardResult(session,input,env,context,request){
   try{return await task}finally{dashboardRequests.delete(pendingKey);if(queue.idle&&sessionQueues.get(identity)===queue)sessionQueues.delete(identity)}
 }
 async function forgetDashboard(session,env){const identity=await sessionIdentity(session,env),prefix=identity+'|';for(const cache of[dashboards,subjectCache])for(const key of cache.entries.keys())if(key.startsWith(prefix))cache.delete(key);yearHistory.delete(identity);yearRequests.delete(identity);studentLimits.delete(identity);diaryStates.delete(identity);contextStates.delete(identity)}
+// ---- Student-stable features: grade reactions and duels -------------------------------------
+// A login session id changes every sign-in; these features need the same key for the same student.
+async function studentKey(session,dashboard,env){return fingerprint(JSON.stringify([env.SESSION_SECRET,'student',session.host,dashboard.student||'',dashboard.klass||'']))}
+const shortId=value=>{let h=2166136261;for(const c of String(value)){h^=c.codePointAt(0);h=Math.imul(h,16777619)}return(h>>>0).toString(36)};
+function seenCookie(value,request,maxAge=90*24*3600){return cookie(value,request,maxAge).replace('enis_session=','enis_seen=')}
+// Compares this quarter with the student's previous visit. Only an encrypted HttpOnly cookie keeps
+// the previous percentages; nothing is stored on the server or readable by page scripts.
+export async function gradeChanges(request,session,dashboard,env){
+  const key=await studentKey(session,dashboard,env),raw=readCookie(request,'enis_seen'),stored=raw?await unseal(raw,env.SESSION_SECRET):null;
+  const state=stored?.kind==='seen'&&stored.key===key&&stored.periods&&typeof stored.periods==='object'?stored:{kind:'seen',key,periods:{}};
+  const now={};for(const s of dashboard.subjects)if(s.hasData&&Number.isFinite(s.score))now[shortId(s.id)]=Math.round(s.score*100);
+  const before=state.periods[dashboard.period],improved=[];
+  if(before)for(const s of dashboard.subjects){const id=shortId(s.id);if(!(id in now))continue;const old=before[id];if(old===undefined||now[id]>old)improved.push({id:s.id,from:old===undefined?null:old/100})}
+  const periods={};for(const p of dashboard.periods)if(state.periods[p.id])periods[p.id]=state.periods[p.id];periods[dashboard.period]=now;
+  return{improved,token:await seal({kind:'seen',key,periods,expires:Date.now()+90*24*3600e3},env.SESSION_SECRET)};
+}
+
+const students=new MemoryCache(2000,512*1024);
+async function knownStudent(session,env,request){const identity=await sessionIdentity(session,env),cached=students.get(identity);if(cached)return cached;const raw=readCookie(request,'enis_who'),stored=raw?await unseal(raw,env.SESSION_SECRET):null;if(stored?.kind!=='who'||stored.identity!==identity)return null;students.set(identity,stored.key,Math.max(1,session.expires-Date.now()));return stored.key}
+async function rememberStudent(session,env,key){students.set(await sessionIdentity(session,env),key,Math.max(1,session.expires-Date.now()))}
+export async function studentCookie(session,env,request){const identity=await sessionIdentity(session,env),key=students.get(identity);if(!key)return null;return cookie(await seal({kind:'who',identity,key,expires:session.expires},env.SESSION_SECRET),request,Math.max(0,Math.floor((session.expires-Date.now())/1000))).replace('enis_session=','enis_who=')}
+// Subjects of two students rarely have identical names ("Математика 10" vs "Математика 7",
+// "Ағылшын тілі" vs "Английский язык"). Names are canonicalised, then paired one-to-one by
+// trigram similarity; subjects without a convincing pair are left out of the duel.
+const SUBJECT_ALIASES=[[/ағылшын|english|англ/,'английский язык'],[/қазақ тіл|казах.*язык|kazakh/,'казахский язык'],[/қазақ әдебиет|казах.*литер/,'казахская литература'],[/орыс тіл|русск.*язык|russian/,'русский язык'],[/орыс әдебиет|русск.*литер/,'русская литература'],[/алгебр/,'алгебра'],[/геометр/,'геометрия'],[/математ|math/,'математика'],[/физик|physics/,'физика'],[/хими|chemistry/,'химия'],[/биолог|biology/,'биология'],[/географ|geography/,'география'],[/информат|икт|computer|ict|программ/,'информатика'],[/истори.*казах|қазақстан тарих|history of kazakhstan/,'история казахстана'],[/всемирн.*истор|дүниежүзі тарих|world history/,'всемирная история'],[/физическ.*культ|физкульт|дене шынықтыру|physical/,'физическая культура'],[/глобальн|global/,'глобальные перспективы'],[/граждан|право|құқық/,'основы права'],[/экономик|economics/,'экономика'],[/самопозн|өзін-өзі тану/,'самопознание'],[/музык|music/,'музыка'],[/художеств|изобраз|art\b|сурет/,'искусство']];
+export function canonicalSubject(value){
+  let text=String(value).toLocaleLowerCase('ru-RU').replace(/ё/g,'е').replace(/\([^)]*\)/g,' ');
+  for(const[pattern,name]of SUBJECT_ALIASES)if(pattern.test(text))return name;
+  return text.replace(/\b(?:[0-9]+|[ivx]+)\b|[0-9]+/g,' ').replace(/класс\w*|кл\.|уровен\w*|углубл\w*|базов\w*|стандарт\w*|профильн\w*|grade|level|сынып/g,' ').replace(/[^a-zа-яәғқңөұүһі]+/g,' ').trim().replace(/\s+/g,' ');
+}
+function trigrams(text){const padded='  '+text+' ',set=new Set();for(let i=0;i<padded.length-2;i++)set.add(padded.slice(i,i+3));return set}
+function similarity(a,b){if(a===b)return 1;if(!a||!b)return 0;const x=trigrams(a),y=trigrams(b);let common=0;for(const t of x)if(y.has(t))common++;return 2*common/(x.size+y.size)}
+export function pairSubjects(left,right){
+  const candidates=[];left.forEach((a,i)=>{const ca=canonicalSubject(a.n);right.forEach((b,j)=>{const score=similarity(ca,canonicalSubject(b.n));if(score>=.6)candidates.push({i,j,score})})});
+  candidates.sort((x,y)=>y.score-x.score);const usedL=new Set(),usedR=new Set(),pairs=[];
+  for(const c of candidates){if(usedL.has(c.i)||usedR.has(c.j))continue;usedL.add(c.i);usedR.add(c.j);pairs.push({key:left[c.i].k,a:left[c.i],b:right[c.j]})}
+  return pairs.sort((x,y)=>left.indexOf(x.a)-left.indexOf(y.a));
+}
+const DUEL_TTL=24*3600e3,DUEL_SCHEMA=['CREATE TABLE IF NOT EXISTS duels (id TEXT PRIMARY KEY, a_key TEXT NOT NULL, a_name TEXT NOT NULL, a_subjects TEXT NOT NULL, b_key TEXT, b_name TEXT, b_subjects TEXT, year_name TEXT NOT NULL, period_number INTEGER NOT NULL, period_label TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)','CREATE TABLE IF NOT EXISTS duel_asks (duel_id TEXT NOT NULL, side TEXT NOT NULL, subject TEXT NOT NULL, status TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (duel_id, side, subject))','CREATE INDEX IF NOT EXISTS duels_expiry ON duels (expires_at)'];
+const duelSchemas=new WeakMap();
+function duelDb(env){
+  const db=env.DUELS;if(!db?.prepare)throw new AppError('Дуэли пока недоступны.',503,'DUEL_OFF');
+  if(!duelSchemas.has(db))duelSchemas.set(db,db.batch(DUEL_SCHEMA.map(sql=>db.prepare(sql))).catch(e=>{duelSchemas.delete(db);throw e}));
+  return duelSchemas.get(db).then(()=>db);
+}
+const subjectKey=value=>String(value).toLocaleLowerCase('ru-RU').replace(/ё/g,'е').replace(/[^a-zа-я0-9әғқңөұүһі]+/g,'');
+const firstName=full=>{const parts=String(full||'').trim().split(/\s+/);return(parts[1]||parts[0]||'Ученик').slice(0,40)};
+function duelSubjects(dashboard){const seen=new Set();return dashboard.subjects.filter(s=>s.hasData&&Number.isFinite(s.score)).map(s=>({k:subjectKey(s.name),n:s.name.slice(0,80),v:Math.round(s.score*100)/100})).filter(s=>s.k&&!seen.has(s.k)&&seen.add(s.k)).slice(0,40)}
+function duelPeriod(dashboard){const period=dashboard.periods.find(p=>p.id===dashboard.period),year=dashboard.years.find(y=>y.id===dashboard.year);return{number:Number(period?.number)||0,label:period?.number?period.number+' четверть':period?.name||'Четверть',year:year?.name||''}}
+function duelView(row,side,asks){
+  const other=side==='a'?'b':'a',pairs=row.b_subjects?pairSubjects(JSON.parse(row.a_subjects),JSON.parse(row.b_subjects)):[];
+  const asked=new Map(asks.filter(a=>a.side===side).map(a=>[a.subject,a.status])),incoming=new Set(asks.filter(a=>a.side===other&&a.status==='pending').map(a=>a.subject));
+  const subjects=[];let me=0,rival=0,draw=0;
+  for(const p of pairs){const mine=p[side],theirs=p[other],diff=mine.v-theirs.v,result=Math.abs(diff)<.5?'draw':diff>0?'win':'lose';if(result==='win')me++;else if(result==='lose')rival++;else draw++;const status=asked.get(p.key)||null;subjects.push({key:p.key,name:mine.n,rivalName:theirs.n===mine.n?undefined:theirs.n,result,mine:mine.v,theirs:status==='allowed'?theirs.v:null,ask:status,incoming:incoming.has(p.key)})}
+  return{id:row.id,side,status:row.b_key?'active':'waiting',me:side==='a'?row.a_name:row.b_name,rival:side==='a'?row.b_name:row.a_name,period:row.period_label,year:row.year_name,score:{me,rival,draw},subjects,expiresAt:row.expires_at};
+}
+async function duelRoute(path,input,session,env,context,request){
+  const db=await duelDb(env),now=Date.now(),id=typeof input.id==='string'&&/^[A-Za-z0-9_-]{16,32}$/.test(input.id)?input.id:null;
+  const own=async(selection)=>{const {result}=await dashboardResult(session,{year:selection.year,period:selection.period,summary:true},env,context,request);return result.dashboard};
+  const selection=()=>{if((input.year&&typeof input.year!=='string')||(input.period&&typeof input.period!=='string'))throw new AppError('Некорректный период.',400);return{year:input.year,period:input.period}};
+  if(path==='create'){
+    const dashboard=await own(selection()),key=await studentKey(session,dashboard,env);await rememberStudent(session,env,key);const subjects=duelSubjects(dashboard),period=duelPeriod(dashboard);
+    if(subjects.length<2)throw new AppError('В этой четверти пока мало оценок для дуэли.',409,'DUEL_EMPTY');
+    await db.prepare('DELETE FROM duel_asks WHERE duel_id IN (SELECT id FROM duels WHERE expires_at < ?)').bind(now).run();await db.prepare('DELETE FROM duels WHERE expires_at < ?').bind(now).run();
+    const open=await db.prepare('SELECT COUNT(*) AS n FROM duels WHERE a_key = ? AND expires_at >= ?').bind(key,now).first();
+    if(open?.n>=5)throw new AppError('У тебя уже 5 открытых дуэлей. Закрой одну из них.',429,'DUEL_LIMIT');
+    const newId=b64(crypto.getRandomValues(new Uint8Array(15)));
+    await db.prepare('INSERT INTO duels (id, a_key, a_name, a_subjects, year_name, period_number, period_label, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(newId,key,firstName(dashboard.student),JSON.stringify(subjects),period.year,period.number,period.label,now,now+DUEL_TTL).run();
+    return{id:newId};
+  }
+  if(!id)throw new AppError('Дуэль не найдена.',404,'DUEL_GONE');
+  const row=await db.prepare('SELECT * FROM duels WHERE id = ? AND expires_at >= ?').bind(id,now).first();
+  if(!row)throw new AppError('Дуэль закончилась или её закрыли.',404,'DUEL_GONE');
+  // Participants are recognised by their diary, so the link alone never reveals anything. The
+  // student key is remembered per login so that polling never reopens the school diary.
+  let dashboard=path==='join'?await own(selection()):null,key=dashboard?await studentKey(session,dashboard,env):await knownStudent(session,env,request);
+  if(!key){dashboard=await own({});key=await studentKey(session,dashboard,env)}
+  await rememberStudent(session,env,key);
+  const side=row.a_key===key?'a':row.b_key===key?'b':null;
+  if(path==='join'){
+    if(side)return{ok:true};
+    if(row.b_key)throw new AppError('В этой дуэли уже есть соперник.',409,'DUEL_TAKEN');
+    const period=duelPeriod(dashboard);
+    if(period.number!==row.period_number||period.year!==row.year_name)throw new AppError('Открой '+row.period_label+(row.year_name?' '+row.year_name:'')+', чтобы принять дуэль.',409,'DUEL_PERIOD');
+    const subjects=duelSubjects(dashboard);if(subjects.length<2)throw new AppError('В этой четверти пока мало оценок для дуэли.',409,'DUEL_EMPTY');
+    const joined=await db.prepare('UPDATE duels SET b_key = ?, b_name = ?, b_subjects = ? WHERE id = ? AND b_key IS NULL').bind(key,firstName(dashboard.student),JSON.stringify(subjects),id).run();
+    if(!joined.meta?.changes)throw new AppError('В этой дуэли уже есть соперник.',409,'DUEL_TAKEN');
+    return{ok:true};
+  }
+  if(!side){
+    if(path==='state'&&!row.b_key)return{invite:{from:row.a_name,period:row.period_label,year:row.year_name,number:row.period_number}};
+    throw new AppError('Это чужая дуэль.',403,'DUEL_FORBIDDEN');
+  }
+  const subject=typeof input.subject==='string'?subjectKey(input.subject):'';
+  if(path==='ask'){
+    if(!row.b_key)throw new AppError('Соперник ещё не принял дуэль.',409,'DUEL_WAITING');
+    if(!subject||!pairSubjects(JSON.parse(row.a_subjects),JSON.parse(row.b_subjects)).some(p=>p.key===subject))throw new AppError('Такого предмета нет у обоих.',400);
+    await db.prepare("INSERT INTO duel_asks (duel_id, side, subject, status, at) VALUES (?, ?, ?, 'pending', ?) ON CONFLICT (duel_id, side, subject) DO NOTHING").bind(id,side,subject,now).run();
+  }else if(path==='answer'){
+    if(typeof input.allow!=='boolean'||!subject)throw new AppError('Некорректный ответ.',400);
+    await db.prepare("UPDATE duel_asks SET status = ?, at = ? WHERE duel_id = ? AND side = ? AND subject = ? AND status = 'pending'").bind(input.allow?'allowed':'denied',now,id,side==='a'?'b':'a',subject).run();
+  }else if(path==='close'){
+    await db.batch([db.prepare('DELETE FROM duel_asks WHERE duel_id = ?').bind(id),db.prepare('DELETE FROM duels WHERE id = ?').bind(id)]);
+    return{closed:true};
+  }else if(path!=='state')throw new AppError('Не найдено.',404);
+  const asks=(await db.prepare('SELECT side, subject, status FROM duel_asks WHERE duel_id = ?').bind(id).all()).results||[];
+  return{duel:duelView(row,side,asks)};
+}
+// Extra static files (PWA manifest, service worker, icons) registered by the entry point.
+const staticFiles=new Map();
+export function addStaticFile(path,body,type,cacheControl){staticFiles.set(path,{body,type,cacheControl,etag:null})}
 const attempts=new Map();
 export function handle(request,env,page,context={}){
   const task=handleRequest(request,env,page,context);
@@ -445,10 +556,7 @@ export function handle(request,env,page,context={}){
 }
 async function handleRequest(request,env,page,context){
   const url=new URL(request.url),started=performance.now();
-  if(url.pathname==='/favicon.svg'){
-    const icon='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset=".1" stop-color="#fbfbff"/><stop offset="1" stop-color="#b8beff"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="#171b26"/><rect x="25" y="29" width="12" height="25" rx="6" fill="url(#g)"/><path d="M31 6C31.8 12.7 35.3 16.2 42 17 35.3 17.8 31.8 21.3 31 28 30.2 21.3 26.7 17.8 20 17 26.7 16.2 30.2 12.7 31 6Z" fill="#9dceb5"/><circle cx="46" cy="49" r="5" fill="#8f98ea"/></svg>';
-    return staticResponse(request,icon,'image/svg+xml','"'+await fingerprint(icon)+'"','public, max-age=86400');
-  }
+  if(staticFiles.has(url.pathname)){const file=staticFiles.get(url.pathname);file.etag??='"'+(await fingerprint(file.body)).slice(0,32)+'"';return staticResponse(request,file.body,file.type,file.etag,file.cacheControl)}
   if(url.pathname==='/'||url.pathname.startsWith('/assets/font-')){
     const rendered=await preparePage(page);
     // Revalidate the small HTML on every visit (304 when unchanged) so a deploy reaches students at once;
@@ -467,7 +575,7 @@ async function handleRequest(request,env,page,context){
     if(url.pathname==='/api/logout'){
       const value=/(?:^|;\s*)enis_session=([^;]+)/.exec(request.headers.get('cookie')||'')?.[1],session=value?await unseal(value,env.SESSION_SECRET):null;
       if(session&&!session.kind&&session.cookies)await forgetDashboard(session,env);
-      const result=response({ok:true},200,{'Set-Cookie':cookie('',request,0)});result.headers.append('Set-Cookie',historyCookie('',request,0));result.headers.append('Set-Cookie',contextCookie('',request,0));return result;
+      const result=response({ok:true},200,{'Set-Cookie':cookie('',request,0)});result.headers.append('Set-Cookie',historyCookie('',request,0));result.headers.append('Set-Cookie',contextCookie('',request,0));result.headers.append('Set-Cookie',seenCookie('',request,0));result.headers.append('Set-Cookie',cookie('',request,0).replace('enis_session=','enis_who='));return result;
     }
     if(url.pathname==='/api/login/start'){
       await key(env.SESSION_SECRET);
@@ -538,8 +646,15 @@ async function handleRequest(request,env,page,context){
       if((input.year&&typeof input.year!=='string')||(input.period&&typeof input.period!=='string')||(input.refresh!==undefined&&typeof input.refresh!=='boolean')||(input.summary!==undefined&&typeof input.summary!=='boolean'))throw new AppError('Некорректный период.',400);
       const {result,cache,saved}=await dashboardResult(session,input,env,context,request);
       const token=await seal({...session,cookies:result.cookies,yearIds:result.yearIds,yearsCheckedAt:result.yearsCheckedAt},env.SESSION_SECRET);
-      const reply=response(result.dashboard,200,{'Set-Cookie':cookie(token,request,Math.max(0,Math.floor((session.expires-Date.now())/1000))),'X-Enis-Cache':cache,'Server-Timing':'app;dur='+(performance.now()-started).toFixed(1)});
+      let changes=null;try{changes=await gradeChanges(request,session,result.dashboard,env)}catch{}
+      const reply=response(changes?{...result.dashboard,improved:changes.improved}:result.dashboard,200,{'Set-Cookie':cookie(token,request,Math.max(0,Math.floor((session.expires-Date.now())/1000))),'X-Enis-Cache':cache,'Server-Timing':'app;dur='+(performance.now()-started).toFixed(1)});
       if(saved)reply.headers.append('Set-Cookie',contextCookie(saved.token,request,saved.maxAge));
+      if(changes)reply.headers.append('Set-Cookie',seenCookie(changes.token,request));
+      return reply;
+    }
+    if(url.pathname.startsWith('/api/duel/')){
+      const body=await duelRoute(url.pathname.slice(10),input,session,env,context,request),reply=response(body),who=await studentCookie(session,env,request);
+      if(who)reply.headers.append('Set-Cookie',who);
       return reply;
     }
     return response({message:'Не найдено.'},404);

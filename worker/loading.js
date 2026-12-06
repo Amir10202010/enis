@@ -1,3 +1,4 @@
+import {addExtras} from './extras.js';
 // Upgrade only the browser's data-loading code. The source page's HTML/CSS stays intact.
 const state=String.raw`
 const quarterCache=new Map(),yearDefaults=new Map(),subjectLoads=new Map(),activeRequests=new Set();
@@ -17,7 +18,9 @@ const load=String.raw`const PET_PHRASES=['Бегу в СУШ за оценкам
 async function load(selection={},initial=false,quiet=false){const n=++requestNumber;dashboardController?.abort();detailsController?.abort();subjectLoads.clear();dashboardController=new AbortController();detailsController=new AbortController();setBusy(true);$('error').classList.add('hidden');const previous=!selection.refresh&&cachedQuarter(selection);if(previous){data=previous;render()}else if(initial){showApp();showPetLoading()}try{const next=await api('dashboard',{...selection,summary:true},{signal:dashboardController.signal});if(n!==requestNumber)return;reuseDetails(next,previous,selection.refresh);if(next.yearsLoading&&previous?.years?.length>next.years.length)next.years=previous.years;data=next;if(!selection.period)yearDefaults.set(next.year,next.period);rememberQuarter(next);render();try{localStorage.setItem('enis-signed-in','1')}catch{}prefetchDetails(next,n).catch(()=>{});ensureYearHistory()}catch(e){if(n!==requestNumber||e.name==='AbortError')return;if(e.status===401){showLogin();if(!initial&&!quiet)notice(e.message)}else{$('error').innerHTML='<span>'+esc(e.message)+'</span><button id="retry">Повторить</button>';$('error').classList.remove('hidden');$('retry').onclick=()=>load(selection,initial);if(!data)$('subjects').innerHTML='<div class="empty"><h2>Данные ещё не загружены</h2>Попробуй обновить дневник.</div>'}}finally{if(n===requestNumber){setBusy(false);$('subjects').removeAttribute('aria-busy')}}}`;
 const open=String.raw`async function openSubject(id,mode){const ref=data;selected=ref.subjects.find(s=>s.id===id);if(!selected)return;const s=selected;previousFocus=document.activeElement;overrides={};sochValue=null;tab=mode;$('modal-title').textContent=s.name;renderModal();$('modal').showModal();document.body.style.overflow='hidden';try{await ensureSubjectDetails(ref,s,true)}catch(e){if(e.name!=='AbortError'&&selected===s&&$('modal').open){$('modal-content').innerHTML='<div class="empty">'+esc(e.message)+'</div>';if(e.status===401)showLogin()}}}`;
 
-export function enhancePage(page){
+export function enhancePage(page){return addExtras(enhanceLoading(page))}
+// Only the browser's data-loading code; the page's HTML and CSS stay byte-for-byte intact.
+export function enhanceLoading(page){
   const match=/<script>\n([\s\S]*?)<\/script>/.exec(page);if(!match)throw new Error('Browser script missing');
   let script=match[1];
   const replaceLine=(prefix,value)=>{const line=script.split('\n').find(s=>s.startsWith(prefix));if(!line)throw new Error('Loading hook missing: '+prefix);script=script.replace(line,value)};

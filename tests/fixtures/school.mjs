@@ -1,6 +1,6 @@
 // A synthetic school; no real credentials or network calls are used.
 // sessionLock models ASP.NET session state: concurrent requests of one student wait, polling every sessionLock ms.
-export function createSchool({host='https://sms.performance.nis.edu.kz',yearCount=24,enrolledYears=3,subjectCount=15,delay=2,sessionLock=0}={}){
+export function createSchool({host='https://sms.performance.nis.edu.kz',yearCount=24,enrolledYears=3,subjectCount=15,delay=2,sessionLock=0,scores=null}={}){
   const locked=new Set();
   const calls=[],diaries=new Map(),activeByStudent=new Map(),peaks=new Map();
   let active=0,peak=0,contextErrors=0;
@@ -20,7 +20,7 @@ export function createSchool({host='https://sms.performance.nis.edu.kz',yearCoun
       if(path==='/JceDiary/GetKlasses')return[{Id:'klass',Name:'11H',OrganizationName:'НИШ Астана-Нура'}];
       if(path==='/JceDiary/GetStudents')return[{Id:student,Name:'Синтетический ученик '+student}];
       if(path==='/JceDiary/GetJceDiary'){diaries.set(student,params.periodId);return{Url:'/Jce/Diary/Index'}}
-      if(path==='/Jce/Diary/GetSubjects')return Array.from({length:subjectCount},(_,i)=>({Id:'s'+i,Name:'Предмет '+i,Score:45,Mark:0,JournalId:student+'|'+diaries.get(student)+'|j'+i,Evaluations:[{Id:'sor',Type:2,ShortName:'СОР',Percent:50,Formula:0},{Id:'soch',Type:3,ShortName:'СОЧ',Percent:50,Formula:0},{Id:'unused',Type:0,ShortName:'Другая',Percent:0,Formula:0}]}));
+      if(path==='/Jce/Diary/GetSubjects')return Array.from({length:subjectCount},(_,i)=>({Id:'s'+i,Name:'Предмет '+i,Score:scores?scores(student,i,diaries.get(student)):45,Mark:0,JournalId:student+'|'+diaries.get(student)+'|j'+i,Evaluations:[{Id:'sor',Type:2,ShortName:'СОР',Percent:50,Formula:0},{Id:'soch',Type:3,ShortName:'СОЧ',Percent:50,Formula:0},{Id:'unused',Type:0,ShortName:'Другая',Percent:0,Formula:0}]}));
       if(path==='/Jce/Diary/GetResultByEvalution'||path==='/Jce/Diary/GetScaleItems'){
         if(params.journalId.split('|')[1]!==diaries.get(student)){contextErrors++;throw new Error('Diary context changed during a read')}
         if(path.endsWith('GetScaleItems'))return[{Start:0,End:39,Result:2},{Start:40,End:64,Result:3},{Start:65,End:84,Result:4},{Start:85,End:100,Result:5}];

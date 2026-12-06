@@ -5,3 +5,9 @@ compatibility_date = "2026-12-01"
 workers_dev = true
 preview_urls = false
 build = { command = "npm run build" }
+
+# Duels (friend comparisons). Tables are created automatically on first use.
+[[d1_databases]]
+binding = "DUELS"
+database_name = "enis-duels"
+database_id = "c99df6af-526f-40fc-b410-1c8998261ac7"
