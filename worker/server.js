@@ -135,23 +135,28 @@ export function calculate(subject,changes={}){
 }
 async function mapLimit(items,limit,fn){const out=new Array(items.length);let index=0,error;await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{while(index<items.length&&!error){const i=index++;try{out[i]=await fn(items[i],i)}catch(e){error=e}}}));if(error)throw error;return out}
 async function settled(values){const results=await Promise.allSettled(values),failed=results.find(r=>r.status==='rejected');if(failed)throw failed.reason;return results.map(r=>r.value)}
+// СУШ answers "Период не найден." for a quarter that has no diary for this student (yet).
+const missingPeriod=error=>error?.code==='UPSTREAM'&&error.status===502&&/^Период не найден/i.test(error.message||'');
 async function studentContext(client,periodId){
   let parallels;
   try{parallels=await client.json('/JceDiary/GetParallels',{periodId})}
   catch(error){
     // СУШ returns this exact response when the student has no enrollment in a period.
     if(error.code==='UPSTREAM'&&error.status===502&&error.message==='Не удалось получить список параллелей')return null;
+    if(missingPeriod(error))return null;
     throw error;
   }
   if(!parallels?.length)return null;
   if(parallels.length!==1)throw new AppError('Войдите с аккаунтом ученика.',409,'STUDENT_ACCOUNT');
-  const parallel=parallels[0],klasses=await client.json('/JceDiary/GetKlasses',{periodId,parallelId:parallel.Id});
+  let klasses;const parallel=parallels[0];
+  try{klasses=await client.json('/JceDiary/GetKlasses',{periodId,parallelId:parallel.Id})}catch(error){if(missingPeriod(error))return null;throw error}
   if(!klasses?.length)return null;
   if(klasses.length!==1)throw new AppError('Войдите с аккаунтом ученика.',409,'STUDENT_ACCOUNT');
   const klass=klasses[0];let students;
   try{students=await client.json('/JceDiary/GetStudents',{periodId,klassId:klass.Id})}
   catch(error){
     if(error.code==='UPSTREAM'&&error.status===502&&error.message==='Не удалось загрузить список учеников для данного класса')return null;
+    if(missingPeriod(error))return null;
     throw error;
   }
   if(!students?.length)return null;
@@ -173,6 +178,7 @@ async function openDiary(client,periodId,contexts){
       if(!entry?.Url)throw new AppError('СУШ не открыл дневник.');
       return{context,entry};
     }catch(error){
+      if(missingPeriod(error))return null;
       // A remembered context that the school no longer accepts is resolved again, once.
       if(!context.cached||attempt||error.status===401||['VERIFICATION','BUSY'].includes(error.code))throw error;
       contexts.delete(periodId);
@@ -238,10 +244,14 @@ export async function loadDashboard(client,selection={},knownYearIds,options={})
   const periods=(await client.json('/Ref/GetPeriods',{schoolYearId:year.id})||[]).map(p=>({id:p.Id,name:name(p.Name),number:+(/\d+/.exec(name(p.Name))?.[0]||0)})).sort((a,b)=>a.number-b.number);
   const month=+new Intl.DateTimeFormat('en',{timeZone:'Asia/Qyzylorda',month:'numeric'}).format(new Date());
   const quarter=month>=9&&month<=10?1:month>=11?2:month<=3?3:4;
-  const period=selection.period?periods.find(p=>p.id===selection.period):periods.find(p=>p.number===(year.actual?quarter:4))||periods[0];
+  let period=selection.period?periods.find(p=>p.id===selection.period):periods.find(p=>p.number===(year.actual?quarter:4))||periods[0];
   if(!period)throw new AppError('Четверть не найдена.',400);
+  let opened=await openDiary(client,period.id,contexts);
+  // A quarter picked by date may not be open in СУШ yet: show the nearest one that is, earlier first.
+  if(!opened&&!selection.period)for(const other of periods.filter(p=>p.id!==period.id).sort((a,b)=>Math.abs(a.number-period.number)-Math.abs(b.number-period.number)||a.number-b.number)){
+    const found=await openDiary(client,other.id,contexts);if(found){period=other;opened=found;break}
+  }
   const base={year:year.id,periods,period:period.id,subjects:[]};
-  const opened=await openDiary(client,period.id,contexts);
   if(!opened){
     if(options.summary&&!knownYearIds){
       let enrolled=false;for(const other of periods)if(other.id!==period.id&&await resolveContext(client,other.id,contexts)){enrolled=true;break}

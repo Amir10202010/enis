@@ -1,6 +1,6 @@
 // A synthetic school; no real credentials or network calls are used.
 // sessionLock models ASP.NET session state: concurrent requests of one student wait, polling every sessionLock ms.
-export function createSchool({host='https://sms.performance.nis.edu.kz',yearCount=24,enrolledYears=3,subjectCount=15,delay=2,sessionLock=0,scores=null}={}){
+export function createSchool({host='https://sms.performance.nis.edu.kz',yearCount=24,enrolledYears=3,subjectCount=15,delay=2,sessionLock=0,scores=null,missingPeriods=[]}={}){
   const locked=new Set();
   const calls=[],diaries=new Map(),activeByStudent=new Map(),peaks=new Map();
   let active=0,peak=0,contextErrors=0;
@@ -14,6 +14,7 @@ export function createSchool({host='https://sms.performance.nis.edu.kz',yearCoun
       if(path==='/Ref/GetSchoolYears')return structuredClone(catalog);
       if(path==='/Ref/GetPeriods')return [4,3,2,1].map(n=>({Id:params.schoolYearId+':'+n,Name:n+'-я четверть'}));
       if(path==='/JceDiary/GetParallels'){
+        if(missingPeriods.includes(params.periodId))throw new Error('Период не найден.');
         if(Number(/^y(\d+):/.exec(params.periodId)?.[1])>=enrolledYears)throw Object.assign(new Error('Не удалось получить список параллелей'),{status:502,code:'UPSTREAM'});
         return[{Id:'parallel'}];
       }

@@ -77,7 +77,7 @@ body{background:radial-gradient(ellipse at 50% 0,#abb2f314,transparent 58%),var(
 /* 2026-12 brand + polish layer: wordmark, GPA, custom selects, tactile states. Pure CSS, no extra requests. */
 .topbar:before{display:none!important;content:none!important}.top-brand{display:flex;align-items:center;margin-right:auto}
 .logo{display:inline-flex;align-items:center;line-height:1}.logo-word{position:relative;font-size:28px;font-weight:850!important;letter-spacing:-.055em;background:linear-gradient(175deg,#fbfbff 15%,#b8beff 95%);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:#e6e8ff;padding:.12em .04em .06em 0}
-.logo-i{position:relative;display:inline-block}.logo-spark{position:absolute;left:50%;top:.13em;width:.36em;height:.36em;margin-left:-.17em;fill:#9dceb5;stroke:none;filter:drop-shadow(0 0 .18em #9dceb566)}.logo-dot{-webkit-text-fill-color:#8f98ea;margin-left:.02em}
+/* Inline, not inline-block: Safari does not paint gradient (background-clip:text) text inside an inline-block child. */.logo-i{position:relative;display:inline}.logo-spark{position:absolute;left:50%;top:.13em;width:.36em;height:.36em;margin-left:-.17em;fill:#9dceb5;stroke:none;filter:drop-shadow(0 0 .18em #9dceb566)}.logo-dot{-webkit-text-fill-color:#8f98ea;margin-left:.02em}
 .logo-lg .logo-word{font-size:40px}.brand.login-mobile-brand{margin-bottom:22px!important}
 .login-screen{background:radial-gradient(60% 45% at 50% -5%,#abb2f31f,transparent 70%),radial-gradient(40% 30% at 85% 105%,#9dceb512,transparent 70%),var(--bg)!important}
 .primary{transition:transform .12s ease,filter .15s ease}.primary:not(:disabled):active{transform:scale(.98)}.primary:not(:disabled):hover{filter:brightness(1.06)}

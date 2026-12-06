@@ -89,3 +89,11 @@ test('live duel sockets reach only participants and changes ping the other side'
   const off=await server.handle(new Request(origin+'/api/duel/live?id='+id,{headers:{origin,upgrade:'websocket',cookie:a.header}}),{SESSION_SECRET:secret,DUELS:env.DUELS},'');
   assert.equal(off.status,404,'without rooms the page keeps polling');
 });
+
+test('a quarter СУШ reports as «Период не найден» falls back instead of failing',async t=>{
+  const school=createSchool({host:'https://sms.noperiod.nis.edu.kz',yearCount:1,subjectCount:2,delay:0,missingPeriods:['y0:2','y0:3','y0:4']});
+  const original=globalThis.fetch;globalThis.fetch=school.fetch;t.after(()=>globalThis.fetch=original);
+  const a=await student(school,'a'),call=caller(await coldServer(),{SESSION_SECRET:secret});
+  const auto=await call(a,'dashboard',{summary:true});assert.equal(auto.status,200,auto.json.message);assert.equal(auto.json.period,'y0:1');assert.equal(auto.json.subjects.length,2);
+  const picked=await call(a,'dashboard',{year:'y0',period:'y0:3',summary:true});assert.equal(picked.status,200,picked.json.message);assert.equal(picked.json.empty,true);
+});
