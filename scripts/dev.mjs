@@ -1,6 +1,11 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
-const env={SESSION_SECRET:process.env.SESSION_SECRET||randomBytes(32).toString('hex')};
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+// Local development only: keep one random secret across restarts so a dev sign-in survives code reloads.
+function devSecret(){const file=join(tmpdir(),'enis-dev-session-secret');try{const value=readFileSync(file,'utf8').trim();if(value.length>=32)return value}catch{}const value=randomBytes(32).toString('hex');writeFileSync(file,value,{mode:0o600});return value}
+const env={SESSION_SECRET:process.env.SESSION_SECRET||devSecret(),ENIS_TIMING:process.env.ENIS_TIMING||'1'};
 const server=createServer(async(req,res)=>{
   try{
     const {default:worker}=await import('../worker/index.js');

@@ -1,9 +1,12 @@
 // A synthetic school; no real credentials or network calls are used.
-export function createSchool({host='https://sms.performance.nis.edu.kz',yearCount=24,enrolledYears=3,subjectCount=15,delay=2}={}){
+// sessionLock models ASP.NET session state: concurrent requests of one student wait, polling every sessionLock ms.
+export function createSchool({host='https://sms.performance.nis.edu.kz',yearCount=24,enrolledYears=3,subjectCount=15,delay=2,sessionLock=0}={}){
+  const locked=new Set();
   const calls=[],diaries=new Map(),activeByStudent=new Map(),peaks=new Map();
   let active=0,peak=0,contextErrors=0;
   const catalog=Array.from({length:yearCount},(_,i)=>({Id:'y'+i,Name:(2026-i)+'-'+(2027-i)+' учебный год',Data:{IsActual:i===0}}));
   async function json(student,path,params={}){
+    if(sessionLock){while(locked.has(student))await new Promise(resolve=>setTimeout(resolve,sessionLock));locked.add(student)}
     calls.push({student,path,...params});active++;peak=Math.max(peak,active);
     const count=(activeByStudent.get(student)||0)+1;activeByStudent.set(student,count);peaks.set(student,Math.max(peaks.get(student)||0,count));
     try{
@@ -24,7 +27,7 @@ export function createSchool({host='https://sms.performance.nis.edu.kz',yearCoun
         return[{Id:params.evalId,Name:params.evalId,Score:params.evalId==='sor'?18:-1,MaxScore:params.evalId==='soch'?40:20}];
       }
       throw new Error('Unexpected synthetic route '+path);
-    }finally{active--;activeByStudent.set(student,activeByStudent.get(student)-1)}
+    }finally{active--;activeByStudent.set(student,activeByStudent.get(student)-1);if(sessionLock)locked.delete(student)}
   }
   return{
     host,calls,catalog,
@@ -33,7 +36,7 @@ export function createSchool({host='https://sms.performance.nis.edu.kz',yearCoun
     async fetch(url,init){
       const path=new URL(url).pathname,student=/(?:^|;\s*)student=([^;]+)/.exec(init.headers.Cookie)?.[1];
       if(!student)throw new Error('Synthetic student cookie required');
-      if(path==='/Jce/Diary/Index')return new Response('<html></html>');
+      if(path==='/Jce/Diary/Index'){if(delay)await new Promise(resolve=>setTimeout(resolve,delay));return new Response('<html></html>')}
       try{return Response.json({success:true,data:await json(student,path,Object.fromEntries(new URLSearchParams(init.body)))})}
       catch(error){return Response.json({success:false,message:error.message})}
     }

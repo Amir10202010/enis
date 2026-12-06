@@ -15,8 +15,7 @@ test('first load overlaps history with grades, reuses reads and limits school co
   const dashboard=await loadDashboard(school.client(),{year:'y0',period:'y0:4'});
   assert.equal(dashboard.subjects.length,15);
   assert.equal(dashboard.subjects.every(s=>s.calculatorSupported),true);
-  assert(school.peak<=6);
-  assert(school.peak>=4);
+  assert.equal(school.peak,1,'one student never has two requests inside the school session lock');
   const selectedCalls=school.calls.filter(c=>c.periodId==='y0:4');
   for(const path of ['GetParallels','GetKlasses','GetStudents'])assert.equal(selectedCalls.filter(c=>c.path.endsWith(path)).length,1);
   assert.equal(school.calls.filter(c=>c.path==='/Ref/GetPeriods'&&c.schoolYearId==='y0').length,1);
@@ -43,11 +42,12 @@ test('Worker responds with the selected diary before history and later supplies 
   const context={waitUntil(task){tasks.push(task)}},session=await token(school.host),selection={year:'y0',period:'y0:1'};
   const first=await handle(request(session,selection),{SESSION_SECRET:secret},'',context);
   assert.equal(first.status,200);const data=await first.json();
-  assert.equal(data.subjects.length,4);assert.equal(data.yearsLoading,true);assert.deepEqual(data.years.map(y=>y.id),['y0']);assert.equal(tasks.length,1);
-  assert(school.active>0);
+  assert.equal(data.subjects.length,4);assert.equal(data.yearsLoading,true);assert.deepEqual(data.years.map(y=>y.id),['y0']);assert.equal(tasks.length,2,'request lifecycle plus one history verification');
+  // The response did not wait for history: its background task is still pending.
+  let historyDone=false;tasks[1].then(()=>{historyDone=true});await new Promise(resolve=>setImmediate(resolve));assert.equal(historyDone,false);
   const saved=/enis_session=([^;]+)/.exec(first.headers.get('set-cookie'))[1];assert.equal((await unseal(saved,secret)).yearsCheckedAt,0);
-  const next=await handle(request(saved,{year:'y0',period:'y0:2'}),{SESSION_SECRET:secret},'',context);assert.equal(next.status,200);assert.equal(tasks.length,1);
-  await Promise.all(tasks);assert.equal(school.active,0);assert(school.peaks.get('a')<=6);
+  const next=await handle(request(saved,{year:'y0',period:'y0:2'}),{SESSION_SECRET:secret},'',context);assert.equal(next.status,200);assert.equal(tasks.length,3,'a later quarter adds only its own lifecycle task, not a second history check');
+  await Promise.all(tasks);assert.equal(school.active,0);assert.equal(school.peaks.get('a'),1);
   const history=await handle(request(saved,{},'/api/years'),{SESSION_SECRET:secret},'');assert.equal(history.status,200);assert.deepEqual((await history.json()).years.map(y=>y.id),['y0','y1','y2']);
   const warm=await handle(request(saved,selection),{SESSION_SECRET:secret},'',context);assert.equal(warm.headers.get('X-Enis-Cache'),'hit');const updated=await warm.json();assert.equal(updated.yearsLoading,false);assert.equal(updated.years.length,3);
 });
@@ -57,7 +57,7 @@ test('100 different students remain isolated with bounded aggregate school concu
   const students=Array.from({length:100},(_,i)=>'student'+i),tokens=await Promise.all(students.map(s=>token(school.host,s)));
   const responses=await Promise.all(tokens.map(session=>handle(request(session,{year:'y0',period:'y0:1'}),{SESSION_SECRET:secret},'')));
   for(let i=0;i<responses.length;i++){assert.equal(responses[i].status,200);const data=await responses[i].json();assert.equal(data.student,'Синтетический ученик '+students[i]);assert(data.subjects.every(s=>s.groups.every(g=>g.rows.length===1)))}
-  assert(school.peak<=18);assert(Array.from(school.peaks.values()).every(p=>p<=6));
+  assert(school.peak<=18);assert(Array.from(school.peaks.values()).every(p=>p===1));
   assert.equal(school.calls.filter(c=>c.path==='/Ref/GetSchoolYears').length,1);
   assert.equal(school.contextErrors,0);
 });
@@ -97,7 +97,8 @@ test('fonts leave HTML intact apart from URLs, use immutable caching and support
   const rendered=await preparePage(page);
   assert.equal(rendered.assets.size,4);
   assert(Buffer.byteLength(rendered.html)<Buffer.byteLength(page)*.35);
-  let reconstructed=rendered.html;
+  assert.equal((rendered.html.match(/rel="preload"/g)||[]).length,2);
+  let reconstructed=rendered.html.replace(/<link rel="preload"[^>]*>/g,'');
   for(const[path,font]of rendered.assets){reconstructed=reconstructed.replaceAll('url('+path+')','url(data:font/woff2;base64,'+Buffer.from(font.bytes).toString('base64')+')');const response=await handle(new Request(origin+path),{},page);assert.equal(response.headers.get('content-type'),'font/woff2');assert.match(response.headers.get('cache-control'),/immutable/);assert.deepEqual(Buffer.from(await response.arrayBuffer()),Buffer.from(font.bytes));const notModified=await handle(new Request(origin+path,{headers:{'if-none-match':font.etag}}),{},page);assert.equal(notModified.status,304);assert.equal(await notModified.text(),'')}
   assert.equal(reconstructed,page);
   const html=await handle(new Request(origin),{},page);assert.equal(await html.text(),rendered.html);assert.equal(html.headers.get('etag'),rendered.etag);

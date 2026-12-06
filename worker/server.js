@@ -23,7 +23,7 @@ class MemoryCache{
   delete(key){const entry=this.entries.get(key);if(entry)this.bytes-=entry.bytes;this.entries.delete(key);}
   set(key,value,ttl){const bytes=encoder.encode(JSON.stringify(value)).byteLength;this.delete(key);if(bytes>this.maxBytes)return;for(const[k,v]of this.entries)if(v.expires<=Date.now())this.delete(k);while(this.entries.size>=this.maxEntries||this.bytes+bytes>this.maxBytes)this.delete(this.entries.keys().next().value);this.entries.set(key,{value,bytes,expires:Date.now()+ttl});this.bytes+=bytes;}
 }
-const references=new MemoryCache(256,2*1024*1024),dashboards=new MemoryCache(128,8*1024*1024),yearHistory=new MemoryCache(128,1024*1024),subjectCache=new MemoryCache(512,8*1024*1024),diaryStates=new MemoryCache(128,1024*1024);
+const references=new MemoryCache(256,2*1024*1024),dashboards=new MemoryCache(128,8*1024*1024),yearHistory=new MemoryCache(128,1024*1024),subjectCache=new MemoryCache(512,8*1024*1024),diaryStates=new MemoryCache(128,1024*1024),contextStates=new MemoryCache(512,2*1024*1024);
 const hostLimits=new Map(),studentLimits=new Map(),referenceRequests=new Map(),dashboardRequests=new Map(),sessionQueues=new Map(),yearRequests=new Map(),subjectRequests=new Map();
 function sessionQueue(identity){
   if(sessionQueues.has(identity))return sessionQueues.get(identity);
@@ -43,9 +43,15 @@ function schoolLimit(host){
   if(!run){if(hostLimits.size>=32)throw new AppError('Сервер занят. Попробуйте позже.',503,'BUSY');hostLimits.set(host,run=limiter(18))}
   return run;
 }
-function studentLimit(identity){if(!studentLimits.has(identity)){if(studentLimits.size>=256)studentLimits.delete(studentLimits.keys().next().value);studentLimits.set(identity,limiter(6))}return studentLimits.get(identity)}
-function dashboardClient(client){
-  const reads=new Map(),run=limiter(6);
+// СУШ (ASP.NET) locks session state per request: a second concurrent request from the same student
+// waits for the lock in ~500 ms polling steps. Measured on the real school: parallel reads of one
+// subject took 55 / 605 / 1059 ms, sequential reads ~60 ms each. So one student = one request at a time.
+const SESSION_PARALLEL=1;
+function studentLimit(identity){if(!studentLimits.has(identity)){if(studentLimits.size>=256)studentLimits.delete(studentLimits.keys().next().value);studentLimits.set(identity,limiter(SESSION_PARALLEL))}return studentLimits.get(identity)}
+function dashboardClient(client,seed){
+  const reads=new Map(),run=limiter(SESSION_PARALLEL);
+  // Seeded values come from this student's own sealed cookie and never enter the shared school cache.
+  for(const[key,value]of Object.entries(seed||{}))reads.set(key,Promise.resolve(structuredClone(value)));
   return{host:client.host,request:client.request.bind(client),json(path,params){
     const reusable=/^\/(?:Ref\/Get(?:SchoolYears|Periods)|JceDiary\/Get(?:Parallels|Klasses|Students))$/.test(path);
     const cacheKey=path+JSON.stringify(params||{});
@@ -70,7 +76,7 @@ export class SchoolClient {
     const init={method,headers,redirect:'manual',signal:AbortSignal.any([AbortSignal.timeout(18000),this.transport.requestSignal].filter(Boolean))};
     if(method==='POST'){headers['Content-Type']='application/x-www-form-urlencoded';init.body=new URLSearchParams(params||{})}
     else for(const [k,v]of Object.entries(params||{}))url.searchParams.set(k,v);
-    let response;
+    let response;const started=performance.now();
     if(this.transport.SUSH_RELAY_URL&&this.transport.SUSH_RELAY_TOKEN){
       const relay=new URL(this.transport.SUSH_RELAY_URL);
       if(relay.protocol!=='https:')throw new AppError('Некорректно настроен сервер подключения.',503,'CONFIG');
@@ -80,6 +86,8 @@ export class SchoolClient {
       for(const c of data.cookies||[])remoteHeaders.append('set-cookie',c);
       response=new Response(data.body,{status:data.status,headers:remoteHeaders});
     }else response=await fetch(url,init);
+    // Development diagnostics only (ENIS_TIMING): route and duration, never parameters, cookies or bodies.
+    if(this.transport.ENIS_TIMING)console.log('[school]',url.pathname,Math.round(performance.now()-started)+'ms',response.status);
     const cookies=response.headers.getSetCookie?.()||(response.headers.get('set-cookie')||'').split(/,(?=\s*[^;,\s]+=)/);
     for(const item of cookies){const pair=item.split(';')[0].trim(),i=pair.indexOf('=');if(i>0)this.cookies[pair.slice(0,i)]=pair.slice(i+1)}
     if([301,302,303,307,308].includes(response.status)){
@@ -150,25 +158,66 @@ async function studentContext(client,periodId){
   if(students.length!==1)throw new AppError('Войдите с аккаунтом ученика.',409,'STUDENT_ACCOUNT');
   return{parallel,klass,student:students[0]};
 }
-export async function studentYears(client,years,limit=4){
-  const enrolled=await mapLimit(years,limit,async year=>{
-    const periods=await client.json('/Ref/GetPeriods',{schoolYearId:year.id})||[];
-    // Check every quarter so enrollment for only part of a year is retained.
-    for(const period of periods)if(await studentContext(client,period.Id))return year;
-    return null;
-  });
-  return enrolled.filter(Boolean);
+// Enrollment IDs for a quarter do not change during a session. Cached entries are only ever
+// produced by studentContext for this authenticated student and are re-verified on failure.
+async function resolveContext(client,periodId,contexts){
+  const known=contexts?.get(periodId);if(known)return{...known,cached:true};
+  const context=await studentContext(client,periodId);if(context)contexts?.set(periodId,context);
+  return context;
+}
+async function openDiary(client,periodId,contexts){
+  for(let attempt=0;;attempt++){
+    const context=await resolveContext(client,periodId,contexts);if(!context)return null;
+    try{
+      const entry=await client.json('/JceDiary/GetJceDiary',{periodId,parallelId:context.parallel.Id,klassId:context.klass.Id,studentId:context.student.Id});
+      if(!entry?.Url)throw new AppError('СУШ не открыл дневник.');
+      return{context,entry};
+    }catch(error){
+      // A remembered context that the school no longer accepts is resolved again, once.
+      if(!context.cached||attempt||error.status===401||['VERIFICATION','BUSY'].includes(error.code))throw error;
+      contexts.delete(periodId);
+    }
+  }
+}
+const startYear=year=>Number(/(?:^|\D)((?:19|20)\d\d)(?:\D|$)/.exec(year.name)?.[1])||null;
+// NIS enrollment is continuous (grades 7–12). Once a student's history has started, this many
+// consecutive older years without enrollment end the scan instead of probing the whole catalog.
+const HISTORY_GAP=3;
+export async function studentYears(client,years,limit=4,contexts){
+  const ordered=years.every(startYear)?[...years].sort((a,b)=>startYear(b)-startYear(a)):null,queue=ordered||years,found=new Array(queue.length);
+  let next=0,error;
+  const finished=()=>{
+    if(!ordered)return false;
+    let seen=false,gap=0;
+    for(let i=0;i<queue.length;i++){if(found[i]===undefined)return false;if(found[i]){seen=true;gap=0}else if(seen&&++gap>=HISTORY_GAP)return true}
+    return false;
+  };
+  await Promise.all(Array.from({length:Math.min(limit,queue.length)},async()=>{
+    while(next<queue.length&&!error&&!finished()){
+      const i=next++,year=queue[i];
+      try{
+        const periods=await client.json('/Ref/GetPeriods',{schoolYearId:year.id})||[];
+        let enrolled=false;
+        // Check every quarter so enrollment for only part of a year is retained.
+        for(const period of periods)if(await resolveContext(client,period.Id,contexts)){enrolled=true;break}
+        found[i]=enrolled;
+      }catch(e){error=e}
+    }
+  }));
+  if(error)throw error;
+  const enrolled=new Set(queue.filter((_,i)=>found[i]));
+  return years.filter(year=>enrolled.has(year));
 }
 export async function loadDashboard(client,selection={},knownYearIds,options={}){
-  client=dashboardClient(client);
+  client=dashboardClient(client,options.seed);const contexts=options.contexts||new Map();
   const allYears=(await client.json('/Ref/GetSchoolYears',{fullData:true})||[]).map(y=>({id:y.Id,name:name(y.Name).replace(/ учебный год$/,''),actual:!!y.Data?.IsActual}));
   const available=knownYearIds?allYears.filter(y=>knownYearIds.includes(y.id)):allYears;
   if(!available.length)throw new AppError('В СУШ пока нет учебных годов для этого ученика.',404,'NO_DATA');
   const year=selection.year?available.find(y=>y.id===selection.year):available.find(y=>y.actual)||available[0];
   if(!year)throw new AppError('Учебный год не найден.',400);
   // Load the chosen diary while history is verified, sharing duplicate reads.
-  let history=knownYearIds?Promise.resolve(available):options.deferHistory||options.summary?null:studentYears(client,allYears);
-  const checkHistory=()=>{if(!history)history=studentYears(client,allYears);history.catch(()=>{});return history};
+  let history=knownYearIds?Promise.resolve(available):options.deferHistory||options.summary?null:studentYears(client,allYears,4,contexts);
+  const checkHistory=()=>{if(!history)history=studentYears(client,allYears,4,contexts);history.catch(()=>{});return history};
   if(history)history.catch(()=>{});
   const finish=async dashboard=>{
     if(options.summary)return{...dashboard,years:knownYearIds?available:[year],yearsLoading:!knownYearIds};
@@ -180,7 +229,7 @@ export async function loadDashboard(client,selection={},knownYearIds,options={})
     const years=await checkHistory();
     if(!years.length)throw new AppError('В СУШ пока нет учебных годов для этого ученика.',404,'NO_DATA');
     if(!years.some(y=>y.id===year.id)){
-      if(!selection.year)return loadDashboard(client,{year:(years.find(y=>y.actual)||years[0]).id},years.map(y=>y.id));
+      if(!selection.year)return loadDashboard(client,{year:(years.find(y=>y.actual)||years[0]).id},years.map(y=>y.id),{contexts});
       throw new AppError('Учебный год не найден.',400);
     }
     return{...dashboard,years};
@@ -192,18 +241,16 @@ export async function loadDashboard(client,selection={},knownYearIds,options={})
   const period=selection.period?periods.find(p=>p.id===selection.period):periods.find(p=>p.number===(year.actual?quarter:4))||periods[0];
   if(!period)throw new AppError('Четверть не найдена.',400);
   const base={year:year.id,periods,period:period.id,subjects:[]};
-  const context=await studentContext(client,period.id);
-  if(!context){
+  const opened=await openDiary(client,period.id,contexts);
+  if(!opened){
     if(options.summary&&!knownYearIds){
-      let enrolled=false;for(const other of periods)if(other.id!==period.id&&await studentContext(client,other.id)){enrolled=true;break}
+      let enrolled=false;for(const other of periods)if(other.id!==period.id&&await resolveContext(client,other.id,contexts)){enrolled=true;break}
       if(!enrolled){if(selection.year)throw new AppError('Учебный год не найден.',400);const years=await checkHistory();if(!years.length)throw new AppError('В СУШ пока нет учебных годов для этого ученика.',404,'NO_DATA');return loadDashboard(client,{year:(years.find(y=>y.actual)||years[0]).id},years.map(y=>y.id),options)}
     }
     return finish({...base,updatedAt:new Date().toISOString(),empty:true});
   }
-  const {parallel,klass,student}=context;
   // IDs are resolved from the authenticated student's access, never from browser input.
-  const entry=await client.json('/JceDiary/GetJceDiary',{periodId:period.id,parallelId:parallel.Id,klassId:klass.Id,studentId:student.Id});
-  if(!entry?.Url)throw new AppError('СУШ не открыл дневник.');
+  const {context:{parallel,klass,student},entry}=opened;
   await(await client.request(entry.Url,undefined,'GET')).text();
   options.onDiaryOpened?.({year:year.id,period:period.id,cookies:client.cookies});
   const raw=await client.json('/Jce/Diary/GetSubjects',{start:0,limit:100});
@@ -238,6 +285,8 @@ export async function unseal(value,secret){try{const [iv,data]=value.split('.'),
 function cookie(value,request,maxAge=HOURS){return'enis_session='+value+'; Path=/; HttpOnly; SameSite=Strict; Max-Age='+maxAge+(new URL(request.url).protocol==='https:'?'; Secure':'')}
 function pendingCookie(value,request,maxAge=900){return cookie(value,request,maxAge).replace('enis_session=','enis_login=')}
 function historyCookie(value,request,maxAge=3600){return cookie(value,request,maxAge).replace('enis_session=','enis_years=')}
+function contextCookie(value,request,maxAge){return cookie(value,request,maxAge).replace('enis_session=','enis_ctx=')}
+const readCookie=(request,cookieName)=>new RegExp('(?:^|;\\s*)'+cookieName+'=([^;]+)').exec(request.headers.get('cookie')||'')?.[1];
 export function schoolIdentity(title,host){const cities=['Астана','Алматы','Шымкент','Караганда','Кызылорда','Кокшетау','Атырау','Уральск','Тараз','Семей','Павлодар','Актобе','Актау','Костанай','Петропавловск','Талдыкорган','Усть-Каменогорск','Туркестан'];const city=cities.find(c=>title.toLocaleLowerCase().includes(c.toLocaleLowerCase()))||'';return{host,name:clean(title.replace(/^Система управления школой\s*\(|\)$/g,'')),city}}
 export async function startLogin(host,transport={}){
   const client=new SchoolClient(host,{},transport),html=await(await client.request('/root',undefined,'GET')).text();
@@ -265,7 +314,11 @@ export async function preparePage(page){
       const bytes=Uint8Array.from(atob(match[3]),c=>c.charCodeAt(0)),hash=await fingerprint(bytes),path='/assets/font-'+hash+'.woff2';
       assets.set(path,{bytes,etag:'"'+hash+'"'});replacements.set(match[0],'url('+path+')');
     }));
-    const html=page.replace(/url\((['"]?)data:font\/woff2;base64,[A-Za-z0-9+/=]+\1\)/g,value=>replacements.get(value)||value);
+    let html=page.replace(/url\((['"]?)data:font\/woff2;base64,[A-Za-z0-9+/=]+\1\)/g,value=>replacements.get(value)||value);
+    // Preload only the subsets every page needs (Cyrillic UI text and Latin digits), so they are
+    // fetched in parallel with HTML parsing instead of after the first layout.
+    const critical=[...html.matchAll(/@font-face\s*\{[^}]*?url\((\/assets\/font-[a-f0-9]+\.woff2)\)[^}]*?unicode-range:([^;}]+)/g)].filter(m=>/U\+0400-045F|U\+0000-00FF/.test(m[2])).map(m=>'<link rel="preload" href="'+m[1]+'" as="font" type="font/woff2" crossorigin>');
+    if(critical.length)html=html.replace('<style>',critical.join('')+'<style>');
     return{html,assets,etag:'"'+await fingerprint(html)+'"'};
   })();
   return pageTask;
@@ -306,8 +359,47 @@ async function subjectResult(session,input,env){
   subjectRequests.set(pendingKey,task);
   try{return await task}finally{subjectRequests.delete(pendingKey);if(queue.idle&&sessionQueues.get(identity)===queue)sessionQueues.delete(identity)}
 }
+// Per-student enrollment IDs and reference lists, kept in memory and in a sealed HttpOnly cookie
+// so a cold server instance can open the diary with 3 school requests instead of 8.
+const CONTEXT_TTL=6*60*60*1000,CONTEXT_COOKIE_LIMIT=3600;
+function packContext({parallel,klass,student}){return{p:parallel.Id,k:klass.Id,kn:klass.Name,o:klass.OrganizationName,s:student.Id,sn:student.Name}}
+function unpackContext(c){return{parallel:{Id:c.p},klass:{Id:c.k,Name:c.kn,OrganizationName:c.o},student:{Id:c.s,Name:c.sn}}}
+async function loadContextState(request,session,identity,env,refresh){
+  if(refresh)return{contexts:{},refs:null,at:Date.now()};
+  const memory=contextStates.get(identity);if(memory)return structuredClone(memory);
+  const value=readCookie(request,'enis_ctx'),stored=value?await unseal(value,env.SESSION_SECRET):null;
+  if(stored?.kind==='ctx'&&stored.identity===identity&&stored.host===session.host&&Date.now()-stored.at<CONTEXT_TTL)return{contexts:stored.contexts||{},refs:stored.refs||null,at:stored.at};
+  return{contexts:{},refs:null,at:Date.now()};
+}
+function contextMap(state){const map=new Map(Object.entries(state.contexts).map(([id,c])=>[id,unpackContext(c)]));const set=map.set.bind(map);map.set=(id,c)=>{state.contexts[id]=packContext(c);state.changed=true;return set(id,c)};const remove=map.delete.bind(map);map.delete=id=>{delete state.contexts[id];state.changed=true;return remove(id)};return map}
+function referenceSeed(state,knownYearIds){
+  const refs=state.refs;if(!refs||!knownYearIds?.length||!knownYearIds.every(id=>refs.years.some(y=>y.Id===id)))return;
+  const seed={['/Ref/GetSchoolYears'+JSON.stringify({fullData:true})]:refs.years};
+  for(const[year,periods]of Object.entries(refs.periods))seed['/Ref/GetPeriods'+JSON.stringify({schoolYearId:year})]=periods;
+  return seed;
+}
+function rememberReferences(state,years,year,periods){
+  // Periods are school reference data; the year list is only stored once this student's history is verified.
+  const next={years:years?years.map(y=>({Id:y.id,Name:y.name,Data:{IsActual:y.actual}})):state.refs?.years||[],periods:{...(state.refs?.periods||{})}};
+  if(year&&periods)next.periods[year]=periods.map(p=>({Id:p.id,Name:p.name}));
+  if(years)for(const id of Object.keys(next.periods))if(!next.years.some(y=>y.Id===id))delete next.periods[id];
+  if(JSON.stringify(next)!==JSON.stringify(state.refs)){state.refs=next;state.changed=true}
+}
+async function saveContextState(state,identity,session,env,keep){
+  if(!state.changed)return null;delete state.changed;
+  const ttl=Math.min(CONTEXT_TTL-(Date.now()-state.at),session.expires-Date.now());if(ttl<=0)return null;
+  contextStates.set(identity,state,Math.min(ttl,30*60*1000));
+  const seal_=value=>seal({kind:'ctx',identity,host:session.host,...value,at:state.at,expires:Date.now()+ttl},env.SESSION_SECRET);
+  let token=await seal_({contexts:state.contexts,refs:state.refs});
+  if(token.length>CONTEXT_COOKIE_LIMIT&&keep){
+    // Keep only the quarters of the year on screen when the full state would not fit a cookie.
+    const contexts=Object.fromEntries(Object.entries(state.contexts).filter(([id])=>keep.periods.includes(id)));
+    token=await seal_({contexts,refs:state.refs&&{years:state.refs.years,periods:{[keep.year]:state.refs.periods[keep.year]}}});
+  }
+  return token.length>CONTEXT_COOKIE_LIMIT?null:{token,maxAge:Math.floor(ttl/1000)};
+}
 function withHistory(result,identity){const proof=yearHistory.get(identity);return proof?{...result,yearIds:proof.years.map(y=>y.id),yearsCheckedAt:proof.checkedAt,dashboard:{...result.dashboard,years:proof.years,yearsLoading:false}}:result}
-async function dashboardResult(session,input,env,context){
+async function dashboardResult(session,input,env,context,request){
   const identity=await sessionIdentity(session,env),cacheKey=selectionKey(identity,input),pendingKey=cacheKey+(input.refresh?'|refresh':'');
   const cached=!input.refresh&&dashboards.get(cacheKey);
   // A cache hit must not replace a newer browser cookie with older school cookies.
@@ -321,25 +413,28 @@ async function dashboardResult(session,input,env,context){
     if(ready)return{result:withHistory({...ready,cookies:session.cookies},identity),cache:'hit'};
     const proof=yearHistory.get(identity),verified=Array.isArray(session.yearIds)&&session.yearsCheckedAt>0&&Date.now()-session.yearsCheckedAt<60*60*1000;
     const client=new SchoolClient(session.host,session.cookies,{...env,readLimit:studentLimit(identity),requestSignal:AbortSignal.timeout(30000)});
-    const options={summary:!!input.summary,onDiaryOpened:state=>diaryStates.set(identity,state,30000),summarySubject:(raw,index,access)=>summarySubject(raw,index,access,identity,session,env,input.refresh)};
+    const knownYearIds=proof?proof.years.map(y=>y.id):verified?session.yearIds:undefined,state=await loadContextState(request,session,identity,env,input.refresh);
+    const options={summary:!!input.summary,contexts:contextMap(state),seed:referenceSeed(state,knownYearIds),onDiaryOpened:state=>diaryStates.set(identity,state,30000),summarySubject:(raw,index,access)=>summarySubject(raw,index,access,identity,session,env,input.refresh)};
     if(!input.summary&&context?.waitUntil&&!proof&&!verified){
       options.deferHistory=check=>{
-        const task=check().then(years=>{if(yearRequests.get(identity)===task)yearHistory.set(identity,{years,checkedAt:Date.now()},Math.min(60*60*1000,session.expires-Date.now()))}).catch(()=>{});
+        const task=check().then(years=>{if(yearRequests.get(identity)===task)yearHistory.set(identity,{years,checkedAt:Date.now()},Math.min(60*60*1000,session.expires-Date.now()));if(state.changed)return saveContextState(state,identity,session,env)}).catch(()=>{});
         yearRequests.set(identity,task);context.waitUntil(task.finally(()=>{if(yearRequests.get(identity)===task)yearRequests.delete(identity)}));
       };
       // Reuse background verification across subsequent quarter requests.
       if(yearRequests.has(identity))options.deferHistory=()=>{};
     }
-    const dashboard=await loadDashboard(client,{year:input.year,period:input.period},proof?proof.years.map(y=>y.id):verified?session.yearIds:undefined,options);
+    const dashboard=await loadDashboard(client,{year:input.year,period:input.period},knownYearIds,options);
+    rememberReferences(state,dashboard.yearsLoading?null:dashboard.years,dashboard.year,dashboard.periods);
+    const saved=await saveContextState(state,identity,session,env,{year:dashboard.year,periods:dashboard.periods.map(p=>p.id)});
     const result={dashboard,cookies:client.cookies,yearIds:dashboard.years.map(y=>y.id),yearsCheckedAt:dashboard.yearsLoading?0:proof?.checkedAt||(verified?session.yearsCheckedAt:Date.now())};
     const ttl=Math.min(15000,session.expires-Date.now());
     if(ttl>0){dashboards.set(cacheKey,result,ttl);dashboards.set(selectionKey(identity,{year:dashboard.year,period:dashboard.period,summary:input.summary}),result,ttl)}
-    return{result,cache:'miss'};
+    return{result,cache:'miss',saved};
   });
   dashboardRequests.set(pendingKey,task);
   try{return await task}finally{dashboardRequests.delete(pendingKey);if(queue.idle&&sessionQueues.get(identity)===queue)sessionQueues.delete(identity)}
 }
-async function forgetDashboard(session,env){const identity=await sessionIdentity(session,env),prefix=identity+'|';for(const cache of[dashboards,subjectCache])for(const key of cache.entries.keys())if(key.startsWith(prefix))cache.delete(key);yearHistory.delete(identity);yearRequests.delete(identity);studentLimits.delete(identity);diaryStates.delete(identity)}
+async function forgetDashboard(session,env){const identity=await sessionIdentity(session,env),prefix=identity+'|';for(const cache of[dashboards,subjectCache])for(const key of cache.entries.keys())if(key.startsWith(prefix))cache.delete(key);yearHistory.delete(identity);yearRequests.delete(identity);studentLimits.delete(identity);diaryStates.delete(identity);contextStates.delete(identity)}
 const attempts=new Map();
 export function handle(request,env,page,context={}){
   const task=handleRequest(request,env,page,context);
@@ -351,12 +446,14 @@ export function handle(request,env,page,context={}){
 async function handleRequest(request,env,page,context){
   const url=new URL(request.url),started=performance.now();
   if(url.pathname==='/favicon.svg'){
-    const icon='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="20" fill="#abb2f3"/><text x="16" y="47" font-family="Arial" font-weight="bold" font-size="50" fill="#14192d">e</text></svg>';
+    const icon='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="18" fill="#171b26"/><g fill="none" stroke-linecap="round" stroke-width="7"><circle cx="32" cy="32" r="18" stroke="#abb2f3" stroke-opacity=".2"/><path d="M14 32h36A18 18 0 1 0 44.7 44.7" stroke="#c4c9ff"/></g><circle cx="48.6" cy="38.9" r="3.8" fill="#9dceb5"/></svg>';
     return staticResponse(request,icon,'image/svg+xml','"'+await fingerprint(icon)+'"','public, max-age=86400');
   }
   if(url.pathname==='/'||url.pathname.startsWith('/assets/font-')){
     const rendered=await preparePage(page);
-    if(url.pathname==='/')return staticResponse(request,rendered.html,'text/html; charset=utf-8',rendered.etag,'public, max-age=60, s-maxage=300, stale-while-revalidate=60');
+    // Revalidate the small HTML on every visit (304 when unchanged) so a deploy reaches students at once;
+    // fonts are content-addressed and cached forever.
+    if(url.pathname==='/')return staticResponse(request,rendered.html,'text/html; charset=utf-8',rendered.etag,'public, no-cache');
     const font=rendered.assets.get(url.pathname);
     return font?staticResponse(request,font.bytes,'font/woff2',font.etag,'public, max-age=31536000, immutable'):response({message:'Не найдено.'},404);
   }
@@ -370,7 +467,7 @@ async function handleRequest(request,env,page,context){
     if(url.pathname==='/api/logout'){
       const value=/(?:^|;\s*)enis_session=([^;]+)/.exec(request.headers.get('cookie')||'')?.[1],session=value?await unseal(value,env.SESSION_SECRET):null;
       if(session&&!session.kind&&session.cookies)await forgetDashboard(session,env);
-      const result=response({ok:true},200,{'Set-Cookie':cookie('',request,0)});result.headers.append('Set-Cookie',historyCookie('',request,0));return result;
+      const result=response({ok:true},200,{'Set-Cookie':cookie('',request,0)});result.headers.append('Set-Cookie',historyCookie('',request,0));result.headers.append('Set-Cookie',contextCookie('',request,0));return result;
     }
     if(url.pathname==='/api/login/start'){
       await key(env.SESSION_SECRET);
@@ -422,24 +519,28 @@ async function handleRequest(request,env,page,context){
     if(url.pathname==='/api/years'){
       const identity=await sessionIdentity(session,env);
       if(yearRequests.has(identity))await yearRequests.get(identity);
-      let proof=yearHistory.get(identity),cookies=session.cookies;
+      let proof=yearHistory.get(identity),cookies=session.cookies,savedContext=null;
       if(!proof){
         const client=new SchoolClient(session.host,session.cookies,{...env,readLimit:studentLimit(identity),requestSignal:AbortSignal.timeout(30000)}),reader=dashboardClient(client);
         const allYears=(await reader.json('/Ref/GetSchoolYears',{fullData:true})||[]).map(y=>({id:y.Id,name:name(y.Name).replace(/ учебный год$/,''),actual:!!y.Data?.IsActual}));
         const verified=Array.isArray(session.yearIds)&&session.yearsCheckedAt>0&&Date.now()-session.yearsCheckedAt<3600000;
-        proof={years:verified?allYears.filter(y=>session.yearIds.includes(y.id)):await studentYears(reader,allYears,input.background?1:4),checkedAt:verified?session.yearsCheckedAt:Date.now()};cookies=client.cookies;
+        const state=await loadContextState(request,session,identity,env);
+        proof={years:verified?allYears.filter(y=>session.yearIds.includes(y.id)):await studentYears(reader,allYears,input.background?2:4,contextMap(state)),checkedAt:verified?session.yearsCheckedAt:Date.now()};cookies=client.cookies;
+        rememberReferences(state,proof.years);savedContext=await saveContextState(state,identity,session,env);
         yearHistory.set(identity,proof,Math.min(60*60*1000,session.expires-Date.now()));
       }
       const token=await seal({...session,cookies,yearIds:proof.years.map(y=>y.id),yearsCheckedAt:proof.checkedAt},env.SESSION_SECRET);
       const result=response({years:proof.years},200,{'Set-Cookie':cookie(token,request,Math.max(0,Math.floor((session.expires-Date.now())/1000)))});
       const proofToken=await seal({kind:'years',identity,host:session.host,yearIds:proof.years.map(y=>y.id),checkedAt:proof.checkedAt,expires:Math.min(session.expires,proof.checkedAt+3600000)},env.SESSION_SECRET);
-      result.headers.append('Set-Cookie',historyCookie(proofToken,request));return result;
+      result.headers.append('Set-Cookie',historyCookie(proofToken,request));if(savedContext)result.headers.append('Set-Cookie',contextCookie(savedContext.token,request,savedContext.maxAge));return result;
     }
     if(url.pathname==='/api/dashboard'){
       if((input.year&&typeof input.year!=='string')||(input.period&&typeof input.period!=='string')||(input.refresh!==undefined&&typeof input.refresh!=='boolean')||(input.summary!==undefined&&typeof input.summary!=='boolean'))throw new AppError('Некорректный период.',400);
-      const {result,cache}=await dashboardResult(session,input,env,context);
+      const {result,cache,saved}=await dashboardResult(session,input,env,context,request);
       const token=await seal({...session,cookies:result.cookies,yearIds:result.yearIds,yearsCheckedAt:result.yearsCheckedAt},env.SESSION_SECRET);
-      return response(result.dashboard,200,{'Set-Cookie':cookie(token,request,Math.max(0,Math.floor((session.expires-Date.now())/1000))),'X-Enis-Cache':cache,'Server-Timing':'app;dur='+(performance.now()-started).toFixed(1)});
+      const reply=response(result.dashboard,200,{'Set-Cookie':cookie(token,request,Math.max(0,Math.floor((session.expires-Date.now())/1000))),'X-Enis-Cache':cache,'Server-Timing':'app;dur='+(performance.now()-started).toFixed(1)});
+      if(saved)reply.headers.append('Set-Cookie',contextCookie(saved.token,request,saved.maxAge));
+      return reply;
     }
     return response({message:'Не найдено.'},404);
   }catch(error){const safe=error instanceof AppError;return response({message:safe?error.message:'СУШ не отвечает. Попробуйте ещё раз.',code:safe?error.code:'NETWORK'},safe?error.status:502,safe&&error.status===401&&error.code==='SESSION'?{'Set-Cookie':cookie('',request,0)}:{})}
