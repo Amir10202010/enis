@@ -7,3 +7,4 @@ outputs/
 public/
 .tools/
 .wrangler/
+.vercel
