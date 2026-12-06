@@ -32,9 +32,12 @@
 
 Сайт работает на Cloudflare Workers: `wrangler.toml`, точка входа `dist/server/index.js` (собирается `npm run build`). Cloudflare выполняет код в ближайшем к пользователю дата-центре (Алматы/Астана), поэтому СУШ видит запрос из Казахстана и не требует капчу. Пользователь с зарубежным VPN может получить капчу.
 
+Основной адрес — https://enis.pages.dev (Cloudflare Pages, тот же код как `dist/pages/_worker.js`); запасной — Worker `enis.<аккаунт>.workers.dev`.
+
 1. `npx wrangler login`
-2. `npx wrangler deploy` (сборка запускается автоматически)
-3. Один раз: `npx wrangler secret put SESSION_SECRET` (случайная строка 32+ символов)
+2. `npm run build && npx wrangler pages deploy dist/pages --project-name enis --branch main`
+3. Запасной Worker: `npx wrangler deploy`
+4. Один раз для каждого: `npx wrangler pages secret put SESSION_SECRET --project-name enis` и `npx wrangler secret put SESSION_SECRET` (случайная строка 32+ символов)
 
 Vercel работает из Франкфурта, и СУШ там требует капчу, которая не работает на чужом домене. Без `SUSH_RELAY_URL` вход на Vercel невозможен.
 

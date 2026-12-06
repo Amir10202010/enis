@@ -446,7 +446,7 @@ export function handle(request,env,page,context={}){
 async function handleRequest(request,env,page,context){
   const url=new URL(request.url),started=performance.now();
   if(url.pathname==='/favicon.svg'){
-    const icon='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="18" fill="#171b26"/><g fill="none" stroke-linecap="round" stroke-width="7"><circle cx="32" cy="32" r="18" stroke="#abb2f3" stroke-opacity=".2"/><path d="M14 32h36A18 18 0 1 0 44.7 44.7" stroke="#c4c9ff"/></g><circle cx="48.6" cy="38.9" r="3.8" fill="#9dceb5"/></svg>';
+    const icon='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset=".1" stop-color="#fbfbff"/><stop offset="1" stop-color="#b8beff"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="#171b26"/><rect x="25" y="29" width="12" height="25" rx="6" fill="url(#g)"/><path d="M31 6C31.8 12.7 35.3 16.2 42 17 35.3 17.8 31.8 21.3 31 28 30.2 21.3 26.7 17.8 20 17 26.7 16.2 30.2 12.7 31 6Z" fill="#9dceb5"/><circle cx="46" cy="49" r="5" fill="#8f98ea"/></svg>';
     return staticResponse(request,icon,'image/svg+xml','"'+await fingerprint(icon)+'"','public, max-age=86400');
   }
   if(url.pathname==='/'||url.pathname.startsWith('/assets/font-')){
