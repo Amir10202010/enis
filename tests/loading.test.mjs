@@ -5,10 +5,10 @@ import {page} from '../worker/page.js';
 import {enhancePage} from '../worker/loading.js';
 function harness(){
   const script=enhancePage(page).match(/<script>\n([\s\S]*?)<\/script>/)[1],state=script.slice(script.indexOf('const quarterCache='),script.indexOf('async function api(')),load=script.split('\n').find(s=>s.startsWith('async function load('));
-  const pending=[],renders=[],elements=new Map(),element=id=>{if(!elements.has(id))elements.set(id,{innerHTML:'',disabled:false,classList:{add(){},remove(){},toggle(){}},setAttribute(){},removeAttribute(){},querySelectorAll(){return[]}});return elements.get(id)};
-  const context=vm.createContext({AbortController,Date,document:{querySelectorAll:()=>[]},element,pending,renders});
-  vm.runInContext(`let data=null,requestNumber=0,selected=null;const $=element,esc=s=>String(s);function setBusy(){}function showApp(){}function showLogin(){cancelDataRequests();data=null}function notice(){}function render(){renders.push(data.period)}function api(path,body,options){return new Promise((resolve,reject)=>pending.push({path,body,signal:options?.signal,resolve,reject}))}${state}\n${load}\nglobalThis.testApi={load,rememberQuarter,cancelDataRequests,quarterCache,yearDefaults,get data(){return data},set data(value){data=value}};`,context);
-  return{api:context.testApi,pending,renders};
+  const pending=[],renders=[],pets=[],elements=new Map(),element=id=>{if(!elements.has(id))elements.set(id,{innerHTML:'',disabled:false,classList:{add(){},remove(){},toggle(){}},setAttribute(){},removeAttribute(){},querySelectorAll(){return[]}});return elements.get(id)};
+  const context=vm.createContext({AbortController,Date,document:{querySelectorAll:()=>[]},element,pending,renders,pets});
+  vm.runInContext(`let data=null,requestNumber=0,selected=null;const $=element,esc=s=>String(s);function setBusy(){}function showApp(){}function showPetLoading(){pets.push(1)}function showLogin(){cancelDataRequests();data=null}function notice(){}function render(){renders.push(data.period)}function api(path,body,options){return new Promise((resolve,reject)=>pending.push({path,body,signal:options?.signal,resolve,reject}))}${state}\n${load}\nglobalThis.testApi={load,rememberQuarter,cancelDataRequests,quarterCache,yearDefaults,get data(){return data},set data(value){data=value}};`,context);
+  return{api:context.testApi,pending,renders,pets};
 }
 const dashboard=(year,period)=>({year,period,subjects:[],years:[],yearsLoading:false});
 test('returning to a cached quarter renders immediately before the school response',async()=>{
@@ -30,6 +30,6 @@ test('forced refresh bypasses browser cache and logout clears all personal data'
 });
 test('year-only selection never flashes a cached quarter from a different year',async()=>{
   const h=harness();h.api.data=dashboard('y0','p1');h.api.rememberQuarter(h.api.data);h.api.yearDefaults.set('y0','p1');
-  const promise=h.api.load({year:'y1'});assert.equal(h.renders.length,0);h.pending[0].resolve(dashboard('y1','p4'));await promise;
+  const promise=h.api.load({year:'y1'});assert.equal(h.renders.length,0);assert.equal(h.pets.length,1,'the pet shows while another year loads');h.pending[0].resolve(dashboard('y1','p4'));await promise;
   assert.equal(h.api.yearDefaults.get('y1'),'p4');assert.equal(h.api.data.year,'y1');
 });
